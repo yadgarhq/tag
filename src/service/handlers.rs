@@ -10,6 +10,7 @@ use yadgar_telemetry::pb::yadgar::telemetry::v1::Kind;
 use super::{
     check_ids, keyless, observed, one, refused, restore_submitted, tel_scope, Tag, SERVICE,
 };
+use crate::cache::{self, Rpc};
 use crate::normalise;
 use crate::pb::yadgar::tag::v1 as db;
 use crate::pb::yadgar::tagapi::v1 as api;
@@ -55,11 +56,23 @@ impl TagService for Tag {
                     reject_unknown: req.reject_unknown,
                     ..Default::default()
                 };
-                let answer = self
-                    .forward(deadline, "ResolveTags", sent, |mut db, r| async move {
+                let fetch = || {
+                    self.forward(deadline, "ResolveTags", sent, |mut db, r| async move {
                         db.resolve_tags(r).await
                     })
-                    .await?;
+                };
+                // S10: only a read-only call is served from the cache. A
+                // writing call inserts and counts, so it always reaches tag-db.
+                // The cached value is tag-db's answer, keyed by the normalised
+                // names; the caller's spellings are restored below either way.
+                let answer = if req.reject_unknown {
+                    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+                    self.cache
+                        .read_through(Rpc::ResolveTags, &names, cache::resolve_cacheable, fetch)
+                        .await?
+                } else {
+                    fetch().await?
+                };
                 Ok(api::ResolveTagsResponse {
                     tags: restore_submitted(answer.tags, entries)?,
                 })
@@ -85,13 +98,17 @@ impl TagService for Tag {
             |r: &api::BatchGetTagsResponse| r.tags.len(),
             async move {
                 check_ids(&req.ids)?;
+                let ids = req.ids.clone();
                 let sent = db::BatchGetTagsRequest {
                     scope: req.scope,
                     ids: req.ids,
                 };
                 let answer = self
-                    .forward(deadline, "BatchGetTags", sent, |mut db, r| async move {
-                        db.batch_get_tags(r).await
+                    .cache
+                    .read_through(Rpc::BatchGetTags, &ids, cache::batch_cacheable, || {
+                        self.forward(deadline, "BatchGetTags", sent, |mut db, r| async move {
+                            db.batch_get_tags(r).await
+                        })
                     })
                     .await?;
                 Ok(api::BatchGetTagsResponse {
@@ -127,13 +144,17 @@ impl TagService for Tag {
                 // The names are normalised as ResolveTags normalises them
                 // (ADR-1799), so a filter by any spelling finds the tag.
                 let entries = normalise::normalise_all(&req.tags).map_err(refused)?;
+                let names: Vec<String> = entries.into_iter().map(|e| e.name).collect();
                 let sent = db::ExpandTagsRequest {
                     scope: req.scope,
-                    tags: entries.into_iter().map(|e| e.name).collect(),
+                    tags: names.clone(),
                 };
                 let answer = self
-                    .forward(deadline, "ExpandTags", sent, |mut db, r| async move {
-                        db.expand_tags(r).await
+                    .cache
+                    .read_through(Rpc::ExpandTags, &names, cache::expand_cacheable, || {
+                        self.forward(deadline, "ExpandTags", sent, |mut db, r| async move {
+                            db.expand_tags(r).await
+                        })
                     })
                     .await?;
                 Ok(api::ExpandTagsResponse {
@@ -200,6 +221,10 @@ impl TagService for Tag {
                     db.promote_tag(r).await
                 })
                 .await?;
+            // S10: the write committed, so every cached answer may be stale.
+            // Bumped and awaited before the caller hears OK; a failed bump
+            // still answers OK (the TTL bounds the staleness).
+            self.cache.bump("PromoteTag").await;
             Ok(api::PromoteTagResponse { meta: answer.meta })
         })
         .await
@@ -230,6 +255,10 @@ impl TagService for Tag {
                     db.alias_tag(r).await
                 })
                 .await?;
+            // S10: the write committed, so every cached answer may be stale.
+            // Bumped and awaited before the caller hears OK; a failed bump
+            // still answers OK (the TTL bounds the staleness).
+            self.cache.bump("AliasTag").await;
             Ok(api::AliasTagResponse { meta: answer.meta })
         })
         .await
@@ -259,6 +288,10 @@ impl TagService for Tag {
                     db.retire_tag(r).await
                 })
                 .await?;
+            // S10: the write committed, so every cached answer may be stale.
+            // Bumped and awaited before the caller hears OK; a failed bump
+            // still answers OK (the TTL bounds the staleness).
+            self.cache.bump("RetireTag").await;
             Ok(api::RetireTagResponse { meta: answer.meta })
         })
         .await

@@ -30,6 +30,7 @@ use yadgar_telemetry::estimator::Class;
 use yadgar_telemetry::grpc::status_name;
 use yadgar_telemetry::observe::{Call, Outcome};
 
+use crate::cache::ReadCache;
 use crate::normalise::{self, Entry};
 use crate::pb::yadgar::common::v1::Scope;
 use crate::pb::yadgar::tag::v1 as db;
@@ -168,14 +169,26 @@ pub struct Tag {
     /// CEILING on every `-db` call. The effective bound is the smaller of this
     /// and what the caller's own deadline has left.
     ceiling: Duration,
+    /// The read cache in front of `tag-db` (S10). Disabled unless
+    /// [`Tag::with_cache`] gives it one.
+    cache: ReadCache,
 }
 
 impl Tag {
+    /// A `Tag` with the read cache disabled: every read reaches `tag-db`.
     pub fn new(channel: Channel, ceiling: Duration) -> Self {
         Self {
             db: TagDbServiceClient::new(channel),
             ceiling,
+            cache: ReadCache::disabled(),
         }
+    }
+
+    /// The same `Tag`, reading through `cache` (S10).
+    #[must_use]
+    pub fn with_cache(mut self, cache: ReadCache) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// Send one request to `tag-db` inside the caller's deadline, and pass its

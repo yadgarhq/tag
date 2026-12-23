@@ -19,6 +19,7 @@ use std::net::SocketAddr;
 
 use tonic::transport::{Channel, Server};
 use yadgar_lifecycle::{drain_within, shutdown, Drain, DRAIN_BUDGET};
+use yadgar_tag::cache::ReadCache;
 use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagServiceServer;
 use yadgar_tag::rotate::{self, Inputs, Schedule};
 use yadgar_tag::serve::{ClientAuth, ServerTls};
@@ -62,6 +63,7 @@ pub async fn serve_until_drained(
     mut server: Server,
     tls: Option<ServerTls>,
     channel: Channel,
+    read_cache: ReadCache,
     ceiling: std::time::Duration,
     watch_inputs: Inputs,
     schedule: Schedule,
@@ -115,7 +117,9 @@ pub async fn serve_until_drained(
     let (ask_to_stop, stop_requested) = tokio::sync::oneshot::channel();
     let serving = tokio::spawn(
         server
-            .add_service(TagServiceServer::new(Tag::new(channel, ceiling)))
+            .add_service(TagServiceServer::new(
+                Tag::new(channel, ceiling).with_cache(read_cache),
+            ))
             .serve_with_shutdown(addr, async {
                 let _ = stop_requested.await;
             }),

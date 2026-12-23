@@ -126,3 +126,21 @@ pub fn watch_set(
 ) -> Inputs {
     Inputs::of(SERVICE, &[&listener, &upstream, config])
 }
+
+/// [`watch_set`] plus every file the cache's Valkey hop read at boot (S10):
+/// the CA, the client certificate, the client key and the password. The
+/// library reads them once and bakes them into its client, so a renewed leaf
+/// reaches it only through this restart (`plans/the-cache-library.md`,
+/// "TLS and the client leaf"). A disabled cache read none, and adds none.
+///
+/// No `ADR-0523-LIBRARY-WATCHED` marker: the shared `boot-reads-watched` gate
+/// knows only `yadgar-lifecycle`'s material, and `yadgar-cache` has no
+/// `impl Material` (it returns paths). `tests/assembly.rs`
+/// (`the_cache_hop_files_join_the_watch_set_only_when_the_cache_is_on`) holds
+/// this set instead.
+pub fn with_cache(inputs: Inputs, cache: &crate::cache::Config) -> Inputs {
+    cache
+        .watched_files()
+        .into_iter()
+        .fold(inputs, |inputs, path| inputs.also(path))
+}
