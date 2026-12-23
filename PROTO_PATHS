@@ -1,0 +1,10 @@
+# What this module vendors from yadgarhq/proto (D70). buf closes the import graph
+# itself, so listing tagapi also brings yadgar/tag/v1 (for Tag, ResolvedTag and
+# TagStatus) and yadgar/common/v1.
+#
+# yadgar/tag/v1 and yadgar/common/v1 are listed explicitly as well, as the plan
+# names them: this service is a CLIENT of TagDbService, so it needs the service
+# definition, not only the messages the API references.
+yadgar/common/v1
+yadgar/tag/v1
+yadgar/tagapi/v1
