@@ -388,7 +388,13 @@ topologySpread:
   topologyKey: kubernetes.io/hostname
   whenUnsatisfiable: ScheduleAnyway
 
+# THE WORKLOADS THAT MAY REACH `tag`, when the ingress policy is enabled. The
+# writers call `ResolveTags` on their own write path and the gateway calls the
+# reads and the curation RPCs from its `/admin` routes (plans/the-tag-module.md,
+# "Packages and services"; the `tagapi.proto` header). Each name is an `app`
+# label. The list grows as writers adopt `tag`; a writer missing here times out
+# on its tag hop once the policy is on, and fails its write closed (ADR-1644).
 networkPolicy:
   enabled: false
-  clients: [gateway]
+  clients: [gateway, task, memory, wiki, agent-prompt]
   scrapeFrom: {}
