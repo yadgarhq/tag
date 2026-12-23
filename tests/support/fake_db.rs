@@ -214,9 +214,18 @@ pub async fn wire(script: Script) -> (Tag, Arc<Mutex<Seen>>) {
     (tag_at(port).await, seen)
 }
 
+/// As [`wire`], with another `-db` request ceiling.
+pub async fn wire_with_ceiling(script: Script, ceiling: Duration) -> (Tag, Arc<Mutex<Seen>>) {
+    let (port, seen) = serve(script).await;
+    (tag_at_with_ceiling(port, ceiling).await, seen)
+}
+
 /// A `Tag` dialling `127.0.0.1:<port>`, whether anything listens there or not.
 pub async fn tag_at(port: u16) -> Tag {
-    let ceiling = Duration::from_secs(14);
+    tag_at_with_ceiling(port, Duration::from_secs(14)).await
+}
+
+async fn tag_at_with_ceiling(port: u16, ceiling: Duration) -> Tag {
     let channel = yadgar_tag::upstream::connect("127.0.0.1", port, None, ceiling)
         .await
         .expect("a cleartext loopback dial is a valid configuration");

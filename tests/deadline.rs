@@ -102,3 +102,135 @@ async fn without_a_caller_deadline_the_ceiling_bounds_the_call() {
         "the ceiling must bound the call, was {inner:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Whose bound cut the call: the caller's deadline, or tag's own ceiling.
+// ---------------------------------------------------------------------------
+
+use std::sync::{Arc, Mutex};
+use support::fake_db::wire_with_ceiling;
+use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagService;
+
+/// Captures what the handlers log, for one test thread.
+#[derive(Clone, Default)]
+struct Logs(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Logs {
+    type Writer = Logs;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+impl Logs {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+fn a_list(timeout: Option<Duration>) -> Request<api::ListTagsRequest> {
+    let mut request = Request::new(api::ListTagsRequest::default());
+    if let Some(timeout) = timeout {
+        request.set_timeout(timeout);
+    }
+    request
+}
+
+/// A silent `tag-db` cut by tag's own ceiling is `UNAVAILABLE`, as a store that
+/// cannot be reached is: the caller still has time, and a retry may land on a
+/// replica that answers. Both shapes: no caller deadline, and a caller deadline
+/// above the ceiling. Neither logs "tag-db returned an error": tag-db returned
+/// nothing.
+#[tokio::test]
+async fn a_call_cut_by_the_ceiling_is_unavailable() {
+    let logs = Logs::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let ceiling = Duration::from_millis(300);
+    let (tag, _) = wire_with_ceiling(
+        Script {
+            hang: true,
+            ..Default::default()
+        },
+        ceiling,
+    )
+    .await;
+
+    for timeout in [None, Some(Duration::from_secs(5))] {
+        let started = Instant::now();
+        let refused = tag
+            .list_tags(a_list(timeout))
+            .await
+            .expect_err("tag-db never answers");
+        assert_eq!(
+            refused.code(),
+            Code::Unavailable,
+            "{timeout:?}: {refused:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{timeout:?}: the ceiling must cut the call, took {:?}",
+            started.elapsed()
+        );
+    }
+    assert!(
+        !logs.text().contains("tag-db returned an error"),
+        "tag's own cut is not a tag-db error:\n{}",
+        logs.text()
+    );
+}
+
+/// A caller deadline below the ceiling stays `DEADLINE_EXCEEDED`: the caller's
+/// own time ran out, so there is nothing to retry against.
+#[tokio::test]
+async fn a_call_cut_by_the_caller_s_deadline_stays_deadline_exceeded() {
+    let (tag, _) = wire(Script {
+        hang: true,
+        ..Default::default()
+    })
+    .await;
+
+    let refused = tag
+        .list_tags(a_list(Some(Duration::from_millis(300))))
+        .await
+        .expect_err("tag-db never answers");
+    assert_eq!(refused.code(), Code::DeadlineExceeded, "{refused:?}");
+}
+
+/// A `DEADLINE_EXCEEDED` that tag-db itself ANSWERED, well inside every bound,
+/// is tag-db's refusal and passes through unchanged.
+#[tokio::test]
+async fn a_deadline_exceeded_answered_by_tag_db_passes_through() {
+    let (tag, _) = wire(Script {
+        list: Some(Err((
+            Code::DeadlineExceeded,
+            "the pool acquire ran past the request deadline".into(),
+        ))),
+        ..Default::default()
+    })
+    .await;
+
+    let refused = tag
+        .list_tags(a_list(None))
+        .await
+        .expect_err("tag-db refused");
+    assert_eq!(refused.code(), Code::DeadlineExceeded);
+    assert_eq!(
+        refused.message(),
+        "the pool acquire ran past the request deadline"
+    );
+}

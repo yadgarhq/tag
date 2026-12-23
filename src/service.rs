@@ -12,15 +12,16 @@
 //!
 //! **THE DEADLINE (ADR-1019).** Each handler reads the caller's `grpc-timeout`
 //! with `Deadline::of`, and the `tag-db` call is bounded by the smaller of what
-//! is left and the chart's `tagDb.requestTimeoutSeconds` ceiling. When it runs
-//! out the caller gets `DEADLINE_EXCEEDED`.
+//! is left and the chart's `tagDb.requestTimeoutSeconds` ceiling. When the
+//! caller's deadline cuts the call it answers `DEADLINE_EXCEEDED`; when the
+//! ceiling cuts it, `UNAVAILABLE` (`Tag::forward`).
 //!
 //! **WHEN `tag-db` CANNOT BE REACHED** the channel answers `UNAVAILABLE`, and
 //! that status is passed on as it is: the class ADR-1644 makes every tagging
 //! module refuse its own write with.
 
 use std::future::Future;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tonic::transport::Channel;
 use tonic::{Request, Response, Status};
@@ -28,14 +29,16 @@ use yadgar_dial::Deadline;
 use yadgar_telemetry::estimator::Class;
 use yadgar_telemetry::grpc::status_name;
 use yadgar_telemetry::observe::{Call, Outcome};
-use yadgar_telemetry::pb::yadgar::telemetry::v1::Kind;
 
 use crate::normalise::{self, Entry};
 use crate::pb::yadgar::common::v1::Scope;
 use crate::pb::yadgar::tag::v1 as db;
 use crate::pb::yadgar::tag::v1::tag_db_service_client::TagDbServiceClient;
-use crate::pb::yadgar::tagapi::v1 as api;
-use crate::pb::yadgar::tagapi::v1::tag_service_server::TagService;
+
+/// The seven `TagService` handlers. A child module, so it reaches `Tag`'s
+/// private fields and this file's helpers without widening them; this file
+/// holds what answering costs, `handlers` what is answered.
+mod handlers;
 
 /// The service name every telemetry record carries.
 const SERVICE: &str = "tag";
@@ -73,6 +76,16 @@ fn forwarded(status: Status, rpc: &'static str) -> Status {
         "tag-db returned an error"
     );
     status
+}
+
+/// Whether a failed call was cut by its bound rather than answered by tag-db:
+/// a deadline or cancellation code once the bound has run out. A caller
+/// deadline that had already passed is cut at once, with a zero bound.
+fn cut(status: &Status, started: Instant, bound: Duration) -> bool {
+    matches!(
+        status.code(),
+        tonic::Code::DeadlineExceeded | tonic::Code::Cancelled
+    ) && started.elapsed() >= bound
 }
 
 /// One of `tag`'s own refusals.
@@ -167,6 +180,16 @@ impl Tag {
 
     /// Send one request to `tag-db` inside the caller's deadline, and pass its
     /// refusal on unchanged.
+    ///
+    /// **WHOSE BOUND CUT THE CALL decides its code.** The call is bounded by
+    /// the smaller of the caller's remaining time and the ceiling. A call cut
+    /// by the CALLER'S deadline is `DEADLINE_EXCEEDED`: the caller's time ran
+    /// out. A call cut by tag's own CEILING (no caller deadline, or one above
+    /// the ceiling) is `UNAVAILABLE`, as a store that cannot be reached is: the
+    /// caller still has time, and a retry may reach a replica that answers.
+    /// Neither cut is logged as "tag-db returned an error", because tag-db
+    /// returned nothing. A `DEADLINE_EXCEEDED` that tag-db itself answered,
+    /// inside the bound, is its refusal and passes through unchanged.
     async fn forward<Q, R, F, Fut>(
         &self,
         deadline: Deadline,
@@ -179,11 +202,32 @@ impl Tag {
         Fut: Future<Output = Result<Response<R>, Status>>,
     {
         let db = self.db.clone();
-        deadline
+        let bound = deadline.bound(self.ceiling);
+        let started = Instant::now();
+        match deadline
             .call(self.ceiling, Request::new(request), |r| send(db, r))
             .await
-            .map(Response::into_inner)
-            .map_err(|status| forwarded(status, rpc))
+        {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) if cut(&status, started, bound) => Err(self.cut_status(status, rpc, bound)),
+            Err(status) => Err(forwarded(status, rpc)),
+        }
+    }
+
+    /// The status a call cut by a bound answers. See [`Tag::forward`].
+    fn cut_status(&self, status: Status, rpc: &'static str, bound: Duration) -> Status {
+        if bound < self.ceiling {
+            tracing::info!(rpc, ?bound, "the caller's deadline cut the tag-db call");
+            return status;
+        }
+        tracing::warn!(
+            rpc,
+            ceiling = ?self.ceiling,
+            "tag-db did not answer within the request ceiling"
+        );
+        Status::unavailable(
+            "the tag store did not answer within tagDb.requestTimeoutSeconds — retry",
+        )
     }
 }
 
@@ -216,254 +260,4 @@ where
 
 fn one<R>(_: &R) -> usize {
     1
-}
-
-#[tonic::async_trait]
-impl TagService for Tag {
-    async fn resolve_tags(
-        &self,
-        request: Request<api::ResolveTagsRequest>,
-    ) -> Result<Response<api::ResolveTagsResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        // A read-only check writes nothing, so it is a read (ADR-1795).
-        let kind = if req.reject_unknown {
-            Kind::Read
-        } else {
-            Kind::Write
-        };
-        let call = Call::start(SERVICE, "ResolveTags", kind, tel_scope(req.scope.as_ref()));
-        observed(
-            call,
-            |r: &api::ResolveTagsResponse| r.tags.len(),
-            async move {
-                let entries = normalise::normalise_all(&req.tags).map_err(refused)?;
-                // ADR-1643: a writing call carries the caller's own write key,
-                // prefixed with its module name. ADR-1795 (OR2 (a)): a read-only
-                // call may omit it. The prefix is the writer's to add and the
-                // D51 contract helper's to check; `tag` forwards the key as sent.
-                if !req.reject_unknown && keyless(req.idempotency.as_ref()) {
-                    return Err(Status::invalid_argument(
-                        "a writing ResolveTags (reject_unknown = false) needs an idempotency \
-                         key: the key of the write it resolves for, prefixed with the calling \
-                         module's name and a colon, for example \"memory:k1\" (ADR-1643)",
-                    ));
-                }
-                // `allow_propose` is never set: it is deprecated and ignored
-                // (ADR-1621), and `..Default::default()` leaves it false.
-                let sent = db::ResolveTagsRequest {
-                    scope: req.scope,
-                    tags: entries.iter().map(|e| e.name.clone()).collect(),
-                    idempotency: req.idempotency,
-                    reject_unknown: req.reject_unknown,
-                    ..Default::default()
-                };
-                let answer = self
-                    .forward(deadline, "ResolveTags", sent, |mut db, r| async move {
-                        db.resolve_tags(r).await
-                    })
-                    .await?;
-                Ok(api::ResolveTagsResponse {
-                    tags: restore_submitted(answer.tags, entries)?,
-                })
-            },
-        )
-        .await
-    }
-
-    async fn batch_get_tags(
-        &self,
-        request: Request<api::BatchGetTagsRequest>,
-    ) -> Result<Response<api::BatchGetTagsResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "BatchGetTags",
-            Kind::Read,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(
-            call,
-            |r: &api::BatchGetTagsResponse| r.tags.len(),
-            async move {
-                check_ids(&req.ids)?;
-                let sent = db::BatchGetTagsRequest {
-                    scope: req.scope,
-                    ids: req.ids,
-                };
-                let answer = self
-                    .forward(deadline, "BatchGetTags", sent, |mut db, r| async move {
-                        db.batch_get_tags(r).await
-                    })
-                    .await?;
-                Ok(api::BatchGetTagsResponse {
-                    tags: answer.tags,
-                    unknown_ids: answer.unknown_ids,
-                })
-            },
-        )
-        .await
-    }
-
-    async fn expand_tags(
-        &self,
-        request: Request<api::ExpandTagsRequest>,
-    ) -> Result<Response<api::ExpandTagsResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "ExpandTags",
-            Kind::Read,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(
-            call,
-            |r: &api::ExpandTagsResponse| r.expansions.len(),
-            async move {
-                if req.tags.is_empty() {
-                    return Err(Status::invalid_argument(
-                        "ExpandTags needs at least one tag name",
-                    ));
-                }
-                // The names are normalised as ResolveTags normalises them
-                // (ADR-1799), so a filter by any spelling finds the tag.
-                let entries = normalise::normalise_all(&req.tags).map_err(refused)?;
-                let sent = db::ExpandTagsRequest {
-                    scope: req.scope,
-                    tags: entries.into_iter().map(|e| e.name).collect(),
-                };
-                let answer = self
-                    .forward(deadline, "ExpandTags", sent, |mut db, r| async move {
-                        db.expand_tags(r).await
-                    })
-                    .await?;
-                Ok(api::ExpandTagsResponse {
-                    expansions: answer.expansions,
-                })
-            },
-        )
-        .await
-    }
-
-    async fn list_tags(
-        &self,
-        request: Request<api::ListTagsRequest>,
-    ) -> Result<Response<api::ListTagsResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "ListTags",
-            Kind::Read,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(call, |r: &api::ListTagsResponse| r.tags.len(), async move {
-            let sent = db::ListTagsRequest {
-                scope: req.scope,
-                status: req.status,
-                page_size: req.page_size,
-                page_token: req.page_token,
-            };
-            let answer = self
-                .forward(deadline, "ListTags", sent, |mut db, r| async move {
-                    db.list_tags(r).await
-                })
-                .await?;
-            Ok(api::ListTagsResponse {
-                tags: answer.tags,
-                next_page_token: answer.next_page_token,
-            })
-        })
-        .await
-    }
-
-    async fn promote_tag(
-        &self,
-        request: Request<api::PromoteTagRequest>,
-    ) -> Result<Response<api::PromoteTagResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "PromoteTag",
-            Kind::Write,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(call, one, async move {
-            let sent = db::PromoteTagRequest {
-                idempotency: req.idempotency,
-                scope: req.scope,
-                id: req.id,
-                expect_version: req.expect_version,
-            };
-            let answer = self
-                .forward(deadline, "PromoteTag", sent, |mut db, r| async move {
-                    db.promote_tag(r).await
-                })
-                .await?;
-            Ok(api::PromoteTagResponse { meta: answer.meta })
-        })
-        .await
-    }
-
-    async fn alias_tag(
-        &self,
-        request: Request<api::AliasTagRequest>,
-    ) -> Result<Response<api::AliasTagResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "AliasTag",
-            Kind::Write,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(call, one, async move {
-            let sent = db::AliasTagRequest {
-                idempotency: req.idempotency,
-                scope: req.scope,
-                id: req.id,
-                canonical_urn: req.canonical_urn,
-                expect_version: req.expect_version,
-            };
-            let answer = self
-                .forward(deadline, "AliasTag", sent, |mut db, r| async move {
-                    db.alias_tag(r).await
-                })
-                .await?;
-            Ok(api::AliasTagResponse { meta: answer.meta })
-        })
-        .await
-    }
-
-    async fn retire_tag(
-        &self,
-        request: Request<api::RetireTagRequest>,
-    ) -> Result<Response<api::RetireTagResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "RetireTag",
-            Kind::Write,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(call, one, async move {
-            let sent = db::RetireTagRequest {
-                idempotency: req.idempotency,
-                scope: req.scope,
-                id: req.id,
-                expect_version: req.expect_version,
-            };
-            let answer = self
-                .forward(deadline, "RetireTag", sent, |mut db, r| async move {
-                    db.retire_tag(r).await
-                })
-                .await?;
-            Ok(api::RetireTagResponse { meta: answer.meta })
-        })
-        .await
-    }
 }
