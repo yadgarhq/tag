@@ -805,3 +805,30 @@ async fn a_huge_tag_is_refused_with_a_short_message() {
     );
     assert_eq!(seen.lock().unwrap().calls(), 0);
 }
+
+/// A tag-db that answers the right number of tags in another order breaks the
+/// contract too: each answer's `submitted` must be the name sent at that
+/// position. tag refuses `INTERNAL` rather than give a spelling another tag's id.
+#[tokio::test]
+async fn an_answer_in_another_order_is_internal() {
+    let answered = |name: &str| db::ResolvedTag {
+        submitted: name.into(),
+        canonical: name.into(),
+        status: db::TagStatus::Proposed as i32,
+        substituted: false,
+        id: id_of(name),
+    };
+    let (tag, _) = wire(Script {
+        resolve: Some(Ok(db::ResolveTagsResponse {
+            tags: vec![answered("b"), answered("a")],
+        })),
+        ..Default::default()
+    })
+    .await;
+
+    let refused = tag
+        .resolve_tags(resolve(&["A", "B"], "k1"))
+        .await
+        .expect_err("a reordered answer cannot be paired");
+    assert_eq!(refused.code(), Code::Internal);
+}

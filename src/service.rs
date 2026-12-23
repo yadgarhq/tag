@@ -106,8 +106,11 @@ fn check_ids(ids: &[String]) -> Result<(), Status> {
 ///
 /// `tag-db` answers one entry per name it received, in the order it received
 /// them, and its `submitted` is the normalised name, because that is all it
-/// saw. The entries are matched BY POSITION. A count that differs is a
-/// contract break by `tag-db`, refused as `INTERNAL` rather than paired wrongly.
+/// saw. The entries are matched BY POSITION, and each pairing is checked: the
+/// answer at a position must name the name sent there. A count that differs, or
+/// an answer in another order, is a contract break by `tag-db`, refused as
+/// `INTERNAL` rather than paired wrongly: a wrong pairing would give a spelling
+/// another tag's id, and the writer would store it.
 fn restore_submitted(
     mut resolved: Vec<db::ResolvedTag>,
     entries: Vec<Entry>,
@@ -120,6 +123,22 @@ fn restore_submitted(
         );
         return Err(Status::internal(
             "the tag store answered with a different number of tags than it was sent",
+        ));
+    }
+    if let Some((position, (tag, entry))) = resolved
+        .iter()
+        .zip(&entries)
+        .enumerate()
+        .find(|(_, (tag, entry))| tag.submitted != entry.name)
+    {
+        tracing::error!(
+            position,
+            sent = %entry.name,
+            answered = %tag.submitted,
+            "tag-db answered ResolveTags out of order"
+        );
+        return Err(Status::internal(
+            "the tag store answered with its tags in a different order than they were sent",
         ));
     }
     for (tag, entry) in resolved.iter_mut().zip(entries) {
