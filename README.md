@@ -285,3 +285,9 @@ to cleartext.
 `RUST_LOG` is listed because the default is this binary's own, not the library's:
 `EnvFilter::from_default_env()` with `RUST_LOG` unset enables NOTHING, and a
 service nobody can observe is one D67 cannot measure either.
+
+## Releases
+
+The first release, `v0.1.0`, is cut by the release App from the first merge
+that carries a readable Changelog (yaadgaar 1105). Every later version is derived
+from the Changelog of each merge.
