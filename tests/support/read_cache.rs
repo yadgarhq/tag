@@ -5,7 +5,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Notify;
 
 use tonic::{Request, Response, Status};
 use yadgar_tag::cache::{Config, ReadCache};
@@ -101,6 +103,26 @@ pub struct Vocab {
     aliases: Arc<Mutex<HashMap<String, String>>>,
     retired: Arc<Mutex<HashSet<String>>>,
     promoted: Arc<Mutex<HashSet<String>>>,
+    /// A one-shot gate on the next `AliasTag` and the next `ExpandTags`.
+    alias_gate: Arc<Mutex<Option<Gate>>>,
+    expand_gate: Arc<Mutex<Option<Gate>>>,
+}
+
+/// A held call: `arrived` fires when the gated call reaches the fake, and
+/// the call waits for `release`. The gated `ExpandTags` has already read the
+/// vocabulary when it waits (it answers what it read); the gated `AliasTag`
+/// changes the vocabulary only after the release (its commit is held).
+#[derive(Clone, Default)]
+pub struct Gate {
+    pub arrived: Arc<Notify>,
+    pub release: Arc<Notify>,
+}
+
+impl Gate {
+    async fn hold(&self) {
+        self.arrived.notify_one();
+        self.release.notified().await;
+    }
 }
 
 impl Vocab {
@@ -111,7 +133,23 @@ impl Vocab {
             aliases: Arc::default(),
             retired: Arc::default(),
             promoted: Arc::default(),
+            alias_gate: Arc::default(),
+            expand_gate: Arc::default(),
         }
+    }
+
+    /// Hold the next `AliasTag` before it commits.
+    pub fn gate_alias(&self) -> Gate {
+        let gate = Gate::default();
+        *self.alias_gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+
+    /// Hold the next `ExpandTags` after it has read the vocabulary.
+    pub fn gate_expand(&self) -> Gate {
+        let gate = Gate::default();
+        *self.expand_gate.lock().unwrap() = Some(gate.clone());
+        gate
     }
 
     /// The normalised name `base` in this run.
@@ -262,6 +300,10 @@ impl TagDbService for Vocab {
                 }
             })
             .collect();
+        let gate = self.expand_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
         Ok(Response::new(db::ExpandTagsResponse { expansions }))
     }
 
@@ -288,6 +330,10 @@ impl TagDbService for Vocab {
         request: Request<db::AliasTagRequest>,
     ) -> Result<Response<db::AliasTagResponse>, Status> {
         self.calls().curation += 1;
+        let gate = self.alias_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.hold().await;
+        }
         let req = request.into_inner();
         self.aliases
             .lock()

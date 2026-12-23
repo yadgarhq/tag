@@ -367,14 +367,14 @@ spec:
             # THE ONLY TRUST STORE FOR THE CACHE HOP. A PATH, never a PEM (D80).
             - name: VALKEY_TLS_CA_FILE
               value: /var/run/config/valkey-ca/ca.pem
-            {{- if .Values.valkey.tls.clientCertSecret }}
             # WHO THIS SERVICE IS TO VALKEY: its own leaf (plan P8,
-            # `tag-client-tls`). The estate Valkey requires one.
+            # `tag-client-tls`). REQUIRED over TLS: the estate Valkey runs
+            # `clientAuth: "required"`, so a hop without the leaf is refused at
+            # the handshake, and the render refuses it first, by name.
             - name: VALKEY_TLS_CLIENT_CERT_FILE
               value: /var/run/secrets/valkey-client-cert/client.crt
             - name: VALKEY_TLS_CLIENT_KEY_FILE
               value: /var/run/secrets/valkey-client-cert/client.key
-            {{- end }}
             {{- end }}
             {{- if .Values.valkey.passwordSecret }}
             # A PATH, never the value (D80). The library refuses the boot,
@@ -594,11 +594,9 @@ spec:
             - name: valkey-ca
               mountPath: /var/run/config/valkey-ca
               readOnly: true
-            {{- if .Values.valkey.tls.clientCertSecret }}
             - name: valkey-client-cert
               mountPath: /var/run/secrets/valkey-client-cert
               readOnly: true
-            {{- end }}
             {{- end }}
             {{- end }}
       volumes:
@@ -724,16 +722,14 @@ spec:
             items:
               - key: {{ required "valkey.tls.caSecretKey names the key inside valkey.tls.caSecret that holds the CA bundle and must be set whenever cache.enabled and valkey.tls.enabled are; see the chart's values.yaml" .Values.valkey.tls.caSecretKey | quote }}
                 path: ca.pem
-        {{- if .Values.valkey.tls.clientCertSecret }}
         - name: valkey-client-cert
           secret:
-            secretName: {{ .Values.valkey.tls.clientCertSecret | quote }}
+            secretName: {{ required "valkey.tls.clientCertSecret names the Secret holding the client leaf tag presents to the read cache's Valkey, which requires one (plan P8: tag-client-tls); it must be set whenever cache.enabled and valkey.tls.enabled are; see the chart's values.yaml" .Values.valkey.tls.clientCertSecret | quote }}
             optional: true
             items:
               - key: {{ required "valkey.tls.clientCertSecretKey names the key inside valkey.tls.clientCertSecret that holds the client certificate and must be set whenever valkey.tls.clientCertSecret is; see the chart's values.yaml" .Values.valkey.tls.clientCertSecretKey | quote }}
                 path: client.crt
               - key: {{ required "valkey.tls.clientKeySecretKey names the key inside valkey.tls.clientCertSecret that holds the client private key and must be set whenever valkey.tls.clientCertSecret is; see the chart's values.yaml" .Values.valkey.tls.clientKeySecretKey | quote }}
                 path: client.key
-        {{- end }}
         {{- end }}
         {{- end }}

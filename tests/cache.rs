@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use support::read_cache::{connected, namespace, unreachable, Vocab};
 use tonic::Request;
-use yadgar_tag::cache::ReadCache;
+use yadgar_tag::cache::{Config, ReadCache};
 use yadgar_tag::pb::yadgar::common::v1 as common;
 use yadgar_tag::pb::yadgar::tagapi::v1 as api;
 use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagService;
@@ -188,6 +188,42 @@ async fn an_unreachable_cache_store_answers_from_tag_db_with_no_error() {
     }
 
     assert_eq!(vocab.calls().batch, 2, "every read reached tag-db");
+}
+
+/// Criterion 9 through the boot path: `TAG_CACHE_ENABLED=0` parsed by
+/// `Config`, the cache built by `ReadCache::new` as `main` builds it, and no
+/// Valkey variable set at all.
+#[tokio::test]
+async fn tag_cache_enabled_zero_through_config_sends_every_read_to_tag_db() {
+    let vars = [
+        ("TAG_CACHE_ENABLED", "0"),
+        ("TAG_CACHE_TTL_SECONDS", "300"),
+        ("TAG_CACHE_MAX_ENTRY_BYTES", "16384"),
+        ("TAG_CACHE_TIMEOUT_MS", "25"),
+    ];
+    let config = Config::from_lookup(&|name| {
+        vars.iter()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| v.to_string())
+    })
+    .expect("a disabled cache needs no Valkey variable");
+    assert!(!config.enabled());
+    let vocab = Vocab::new();
+    let (tag, _) = vocab.tag(ReadCache::new(config)).await;
+    let ids = vec![vocab.id(&vocab.name("decision"))];
+    let names = vec![vocab.name("decision")];
+
+    for _ in 0..2 {
+        tag.batch_get_tags(batch(&ids)).await.expect("batch");
+        tag.expand_tags(expand(&names)).await.expect("expand");
+        tag.resolve_tags(resolve(&names, true, ""))
+            .await
+            .expect("resolve");
+        tokio::time::sleep(SETTLE).await;
+    }
+
+    let calls = vocab.calls();
+    assert_eq!((calls.batch, calls.expand, calls.resolve), (2, 2, 2));
 }
 
 #[tokio::test]

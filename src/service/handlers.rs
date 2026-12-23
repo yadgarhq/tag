@@ -68,7 +68,13 @@ impl TagService for Tag {
                 let answer = if req.reject_unknown {
                     let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
                     self.cache
-                        .read_through(Rpc::ResolveTags, &names, cache::resolve_cacheable, fetch)
+                        .read_through(
+                            Rpc::ResolveTags,
+                            &names,
+                            deadline,
+                            cache::resolve_cacheable,
+                            fetch,
+                        )
                         .await?
                 } else {
                     fetch().await?
@@ -105,11 +111,17 @@ impl TagService for Tag {
                 };
                 let answer = self
                     .cache
-                    .read_through(Rpc::BatchGetTags, &ids, cache::batch_cacheable, || {
-                        self.forward(deadline, "BatchGetTags", sent, |mut db, r| async move {
-                            db.batch_get_tags(r).await
-                        })
-                    })
+                    .read_through(
+                        Rpc::BatchGetTags,
+                        &ids,
+                        deadline,
+                        cache::batch_cacheable,
+                        || {
+                            self.forward(deadline, "BatchGetTags", sent, |mut db, r| async move {
+                                db.batch_get_tags(r).await
+                            })
+                        },
+                    )
                     .await?;
                 Ok(api::BatchGetTagsResponse {
                     tags: answer.tags,
@@ -151,11 +163,17 @@ impl TagService for Tag {
                 };
                 let answer = self
                     .cache
-                    .read_through(Rpc::ExpandTags, &names, cache::expand_cacheable, || {
-                        self.forward(deadline, "ExpandTags", sent, |mut db, r| async move {
-                            db.expand_tags(r).await
-                        })
-                    })
+                    .read_through(
+                        Rpc::ExpandTags,
+                        &names,
+                        deadline,
+                        cache::expand_cacheable,
+                        || {
+                            self.forward(deadline, "ExpandTags", sent, |mut db, r| async move {
+                                db.expand_tags(r).await
+                            })
+                        },
+                    )
                     .await?;
                 Ok(api::ExpandTagsResponse {
                     expansions: answer.expansions,
@@ -216,15 +234,14 @@ impl TagService for Tag {
                 id: req.id,
                 expect_version: req.expect_version,
             };
+            // S10: `curate` bumps the epoch after the commit (or an unknown
+            // outcome), on a task the caller cannot cancel. A failed bump
+            // still answers OK; the TTL bounds the staleness.
             let answer = self
-                .forward(deadline, "PromoteTag", sent, |mut db, r| async move {
+                .curate(deadline, "PromoteTag", sent, |mut db, r| async move {
                     db.promote_tag(r).await
                 })
                 .await?;
-            // S10: the write committed, so every cached answer may be stale.
-            // Bumped and awaited before the caller hears OK; a failed bump
-            // still answers OK (the TTL bounds the staleness).
-            self.cache.bump("PromoteTag").await;
             Ok(api::PromoteTagResponse { meta: answer.meta })
         })
         .await
@@ -250,15 +267,14 @@ impl TagService for Tag {
                 canonical_urn: req.canonical_urn,
                 expect_version: req.expect_version,
             };
+            // S10: `curate` bumps the epoch after the commit (or an unknown
+            // outcome), on a task the caller cannot cancel. A failed bump
+            // still answers OK; the TTL bounds the staleness.
             let answer = self
-                .forward(deadline, "AliasTag", sent, |mut db, r| async move {
+                .curate(deadline, "AliasTag", sent, |mut db, r| async move {
                     db.alias_tag(r).await
                 })
                 .await?;
-            // S10: the write committed, so every cached answer may be stale.
-            // Bumped and awaited before the caller hears OK; a failed bump
-            // still answers OK (the TTL bounds the staleness).
-            self.cache.bump("AliasTag").await;
             Ok(api::AliasTagResponse { meta: answer.meta })
         })
         .await
@@ -283,15 +299,14 @@ impl TagService for Tag {
                 id: req.id,
                 expect_version: req.expect_version,
             };
+            // S10: `curate` bumps the epoch after the commit (or an unknown
+            // outcome), on a task the caller cannot cancel. A failed bump
+            // still answers OK; the TTL bounds the staleness.
             let answer = self
-                .forward(deadline, "RetireTag", sent, |mut db, r| async move {
+                .curate(deadline, "RetireTag", sent, |mut db, r| async move {
                     db.retire_tag(r).await
                 })
                 .await?;
-            // S10: the write committed, so every cached answer may be stale.
-            // Bumped and awaited before the caller hears OK; a failed bump
-            // still answers OK (the TTL bounds the staleness).
-            self.cache.bump("RetireTag").await;
             Ok(api::RetireTagResponse { meta: answer.meta })
         })
         .await

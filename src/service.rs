@@ -227,6 +227,51 @@ impl Tag {
         }
     }
 
+    /// A curation write (`PromoteTag`, `AliasTag`, `RetireTag`) and the epoch
+    /// bump that follows it (S10).
+    ///
+    /// **ON ITS OWN TASK.** The forward and the bump run in a spawned task that
+    /// the handler awaits, so a caller that cancels, or a `grpc-timeout` that
+    /// drops the handler's future, cannot stop a write that `tag-db` may
+    /// already have committed from bumping the epoch.
+    ///
+    /// **THE BUMP FOLLOWS THE COMMIT, AND ALSO AN UNKNOWN OUTCOME.** It runs
+    /// after `tag-db` answers OK, never before (a read between an early bump
+    /// and the commit would cache the old answer at the new token). It also
+    /// runs when the outcome is unknown ([`crate::cache::outcome_unknown`]: a
+    /// cut, a cancel, a transport failure), because the write may have
+    /// committed; a spurious bump costs only misses. A refusal bumps nothing.
+    async fn curate<Q, R, F, Fut>(
+        &self,
+        deadline: Deadline,
+        rpc: &'static str,
+        request: Q,
+        send: F,
+    ) -> Result<R, Status>
+    where
+        Q: Send + 'static,
+        R: Send + 'static,
+        F: FnOnce(TagDbServiceClient<Channel>, Request<Q>) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Response<R>, Status>> + Send,
+    {
+        let tag = self.clone();
+        let work = tokio::spawn(async move {
+            let result = tag.forward(deadline, rpc, request, send).await;
+            let changed = match &result {
+                Ok(_) => true,
+                Err(status) => crate::cache::outcome_unknown(status),
+            };
+            if changed {
+                tag.cache.bump_within(rpc, deadline).await;
+            }
+            result
+        });
+        work.await.unwrap_or_else(|e| {
+            tracing::error!(rpc, error = %e, "the curation task did not finish");
+            Err(Status::internal("the curation call did not finish"))
+        })
+    }
+
     /// The status a call cut by a bound answers. See [`Tag::forward`].
     fn cut_status(&self, status: Status, rpc: &'static str, bound: Duration) -> Status {
         if bound < self.ceiling {

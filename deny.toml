@@ -41,8 +41,8 @@ allow = [
     "CDLA-Permissive-2.0",
 
     # ADDED DELIBERATELY for S10, as gateway added it: `yadgar-cache` brings
-    # `redis` 1.6, which depends on xxhash-rust, and O10 says a new licence is a
-    # decision.
+    # `redis` 1.x (1.8 in Cargo.lock), which depends on xxhash-rust, and O10
+    # says a new licence is a decision.
     #
     # READ THE SPDX IDENTIFIER, NOT THE ABBREVIATION. `BSL-1.0` is the BOOST
     # Software License 1.0: permissive, no copyleft, no attribution obligation
@@ -50,7 +50,7 @@ allow = [
     # of this stack, is `BUSL-1.1`, a different licence.
     #
     # Not avoidable: xxhash-rust is a hard, non-optional dependency of `redis`
-    # 1.6, with no feature that removes it.
+    # 1.x, with no feature that removes it.
     "BSL-1.0",
 ]
 confidence-threshold = 0.9

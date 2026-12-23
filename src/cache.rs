@@ -33,6 +33,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use prost::Message;
 use tonic::Status;
@@ -40,6 +41,8 @@ use yadgar_cache::{
     Bound, Cache, CacheSettings, ConfigError, Epoch, Key, KeyBuilder, Kind, Lookup, Namespace,
     ValkeyConfig,
 };
+
+use yadgar_dial::{Deadline, DEADLINE_MARGIN};
 
 use crate::pb::yadgar::tag::v1 as db;
 
@@ -186,14 +189,15 @@ impl ReadCache {
     }
 
     /// Serve `rpc` for `parts` from the cache, or from `fetch` (the `tag-db`
-    /// call) on anything but a hit. The epoch is read first; the answer of
-    /// `fetch` is written at that token only when a token came back and
-    /// `cacheable` accepts the answer. A refusal from `fetch` is returned and
-    /// never written.
+    /// call) on anything but a hit. The epoch is read first, bounded by the
+    /// caller's remaining time ([`bound`]); the answer of `fetch` is written
+    /// at that token only when a token came back and `cacheable` accepts the
+    /// answer. A refusal from `fetch` is returned and never written.
     pub async fn read_through<R, F, Fut>(
         &self,
         rpc: Rpc,
         parts: &[String],
+        deadline: Deadline,
         cacheable: fn(&R) -> bool,
         fetch: F,
     ) -> Result<R, Status>
@@ -205,7 +209,7 @@ impl ReadCache {
         let key = self.key(rpc, parts);
         let (mut lookups, token) = self
             .cache
-            .get_many_at_epoch(&self.epoch, std::slice::from_ref(&key), Bound::Timeout)
+            .get_many_at_epoch(&self.epoch, std::slice::from_ref(&key), bound(deadline))
             .await;
         if let Some(Lookup::Hit(bytes)) = lookups.pop() {
             match R::decode(bytes.as_slice()) {
@@ -231,11 +235,35 @@ impl ReadCache {
         Ok(answer)
     }
 
-    /// Move the vocabulary epoch to a fresh token, awaited and bounded by
-    /// `cache.timeoutMs`. Called after a curation write `tag-db` answered OK.
-    /// A failure is logged; the library counts it in
-    /// `yadgar_tag_cache_epoch_bump_failures_total`, and the caller answers OK.
-    pub async fn bump(&self, rpc: &'static str) {
+    /// Move the vocabulary epoch to a fresh token, bounded by
+    /// `cache.timeoutMs`, ON ITS OWN TASK, and wait for it no longer than the
+    /// caller's remaining time ([`bound`]). The task is not tied to the
+    /// handler's future: a caller that cancels, or whose deadline passes, does
+    /// not stop the bump. A failure is logged; the library counts it in
+    /// `yadgar_tag_cache_epoch_bump_failures_total`, and the caller answers as
+    /// `tag-db` did.
+    pub async fn bump_within(&self, rpc: &'static str, deadline: Deadline) {
+        let cache = self.clone();
+        let task = tokio::spawn(async move { cache.bump(rpc).await });
+        match deadline.remaining() {
+            None => {
+                let _ = task.await;
+            }
+            Some(left) => {
+                let wait = left.saturating_sub(DEADLINE_MARGIN);
+                if tokio::time::timeout(wait, task).await.is_err() {
+                    tracing::info!(
+                        rpc,
+                        "the caller's deadline ended the wait for the epoch bump; \
+                         the bump goes on"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The bump itself, awaited and bounded by `cache.timeoutMs`.
+    async fn bump(&self, rpc: &'static str) {
         if let Err(fault) = self.cache.bump_epoch(&self.epoch).await {
             tracing::warn!(
                 rpc,
@@ -245,6 +273,35 @@ impl ReadCache {
             );
         }
     }
+}
+
+/// The bound on a cache lookup: the caller's remaining time less
+/// [`DEADLINE_MARGIN`], as every `tag-db` call is bounded, and never past
+/// `cache.timeoutMs` (the library takes the smaller). No caller deadline is
+/// the configured timeout alone.
+pub fn bound(deadline: Deadline) -> Bound {
+    match deadline.remaining() {
+        None => Bound::Timeout,
+        Some(left) => Bound::Until(Instant::now() + left.saturating_sub(DEADLINE_MARGIN)),
+    }
+}
+
+/// Whether a failed curation call may still have committed in `tag-db`: a
+/// call cut by a bound or cancelled, or a transport or server failure after
+/// the request may have been sent. Those bump the epoch, since a spurious bump
+/// costs only misses. A refusal `tag-db` answered (a reason token, a missing
+/// row, a version mismatch) wrote nothing and bumps nothing.
+pub fn outcome_unknown(status: &Status) -> bool {
+    use tonic::Code;
+    matches!(
+        status.code(),
+        Code::DeadlineExceeded
+            | Code::Cancelled
+            | Code::Unavailable
+            | Code::Unknown
+            | Code::Internal
+            | Code::DataLoss
+    )
 }
 
 /// A read-only `ResolveTags` answer is cached only when every name resolved

@@ -246,3 +246,117 @@ async fn a_failed_bump_answers_ok_is_counted_and_the_ttl_bounds_the_stale_answer
     assert_eq!(vocab.calls().expand, 2, "the expired entry is not served");
     assert!(after.contains(&vocab.id(&decisions)));
 }
+
+/// N1 (a): the bump comes AFTER the commit. The alias is held inside tag-db
+/// before it commits, and a read runs meanwhile. An implementation that
+/// bumped before forwarding would let that read cache the pre-alias answer
+/// at the new token, and the read after the commit would hit it.
+#[tokio::test]
+async fn a_read_while_a_curation_write_is_uncommitted_does_not_survive_its_commit() {
+    let vocab = Vocab::new();
+    let (tag, _) = vocab.tag(connected(&namespace(), 300).await).await;
+    let tag = std::sync::Arc::new(tag);
+    let decision = vocab.name("decision");
+    let decisions = vocab.name("decisions");
+    let names = vec![decision.clone()];
+
+    let gate = vocab.gate_alias();
+    let writer = {
+        let tag = tag.clone();
+        let request = alias(&vocab.id(&decisions), &vocab.id(&decision));
+        tokio::spawn(async move { tag.alias_tag(request).await })
+    };
+    gate.arrived.notified().await;
+
+    // While the alias is uncommitted: a miss, written at the current token.
+    let during = expanded(&tag, &names).await;
+    assert!(!during.contains(&vocab.id(&decisions)));
+    tokio::time::sleep(SETTLE).await;
+
+    gate.release.notify_one();
+    writer.await.unwrap().expect("the alias answers OK");
+
+    let before = vocab.calls().expand;
+    let after = expanded(&tag, &names).await;
+    assert_eq!(
+        vocab.calls().expand,
+        before + 1,
+        "the read after the commit reached tag-db"
+    );
+    assert!(after.contains(&vocab.id(&decisions)), "{after:?}");
+}
+
+/// N1 (b): the token is taken BEFORE the fetch. A read is held inside tag-db
+/// after it has read the old vocabulary, and a curation write commits and
+/// bumps meanwhile. An implementation that read the token after the fetch
+/// would write the old answer at the new token, and the next read would hit
+/// it; with the token taken first, the entry lands stale.
+#[tokio::test]
+async fn a_read_fetched_before_a_bump_is_not_served_after_it() {
+    let vocab = Vocab::new();
+    let (tag, _) = vocab.tag(connected(&namespace(), 300).await).await;
+    let tag = std::sync::Arc::new(tag);
+    let decision = vocab.name("decision");
+    let decisions = vocab.name("decisions");
+    let names = vec![decision.clone()];
+
+    let gate = vocab.gate_expand();
+    let reader = {
+        let tag = tag.clone();
+        let names = names.clone();
+        tokio::spawn(async move { expanded(&tag, &names).await })
+    };
+    gate.arrived.notified().await;
+
+    tag.alias_tag(alias(&vocab.id(&decisions), &vocab.id(&decision)))
+        .await
+        .expect("the alias answers OK");
+
+    gate.release.notify_one();
+    let old = reader.await.unwrap();
+    assert!(
+        !old.contains(&vocab.id(&decisions)),
+        "the held read saw the old vocabulary"
+    );
+    tokio::time::sleep(SETTLE).await;
+
+    let before = vocab.calls().expand;
+    let after = expanded(&tag, &names).await;
+    assert_eq!(vocab.calls().expand, before + 1, "the next read must miss");
+    assert!(after.contains(&vocab.id(&decisions)), "{after:?}");
+}
+
+/// N2: a curation call whose outcome is unknown still bumps. The alias is
+/// held in tag-db past the caller's deadline, so `tag` cuts the call and
+/// answers DEADLINE_EXCEEDED; the write may have committed, so the cached
+/// answer must not be served again.
+#[tokio::test]
+async fn a_curation_cut_by_the_callers_deadline_still_bumps() {
+    let vocab = Vocab::new();
+    let (tag, _) = vocab.tag(connected(&namespace(), 300).await).await;
+    let decision = vocab.name("decision");
+    let decisions = vocab.name("decisions");
+    let names = vec![decision.clone()];
+
+    cache_expansion(&tag, &vocab, &names).await;
+
+    let gate = vocab.gate_alias();
+    let mut request = alias(&vocab.id(&decisions), &vocab.id(&decision));
+    request
+        .metadata_mut()
+        .insert("grpc-timeout", "500m".parse().unwrap());
+    let status = tag
+        .alias_tag(request)
+        .await
+        .expect_err("the caller's deadline cuts the held alias");
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+
+    let before = vocab.calls().expand;
+    expanded(&tag, &names).await;
+    assert_eq!(
+        vocab.calls().expand,
+        before + 1,
+        "the unknown outcome bumped the epoch"
+    );
+    gate.release.notify_one();
+}

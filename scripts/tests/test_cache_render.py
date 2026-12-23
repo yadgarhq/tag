@@ -116,6 +116,15 @@ def test_the_cache_on_over_tls_without_a_ca_secret_refuses_naming_it():
     assert "valkey.tls.caSecret" in done.stderr
 
 
+def test_the_cache_on_over_tls_without_a_client_leaf_refuses_naming_it():
+    # The estate Valkey requires a client certificate, so the chart refuses
+    # a TLS hop that would present none rather than rendering one Valkey
+    # would refuse at the handshake.
+    done = helm(*[a for a in TLS_ON if "clientCertSecret=" not in a])
+    assert done.returncode != 0
+    assert "valkey.tls.clientCertSecret" in done.stderr
+
+
 @pytest.mark.parametrize(
     "key,low,high",
     [
