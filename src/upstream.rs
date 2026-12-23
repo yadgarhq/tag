@@ -343,7 +343,7 @@ pub async fn connect(
 pub const REQUEST_TIMEOUT: &str = "TAG_DB_REQUEST_TIMEOUT_SECONDS";
 
 /// The chart key that renders [`REQUEST_TIMEOUT`]. Named, not derived, for the
-/// reason [`CHART_KEY`] is.
+/// reason [`crate::serve::CHART_KEY`] is.
 pub const REQUEST_TIMEOUT_CHART_KEY: &str = "tagDb.requestTimeoutSeconds";
 
 /// The request timeout for the `tag-db` hop, read through `lookup`.
@@ -352,7 +352,7 @@ pub const REQUEST_TIMEOUT_CHART_KEY: &str = "tagDb.requestTimeoutSeconds";
 /// an unset or empty value, a non-integer, and anything outside
 /// [`yadgar_dial::min_request_timeout`]..=[`yadgar_dial::max_request_timeout`],
 /// each refusal naming [`REQUEST_TIMEOUT`] and [`REQUEST_TIMEOUT_CHART_KEY`].
-/// The chart's default of 30 lives in `chart/values.yaml`, not here.
+/// The chart's default of 14 lives in `chart/values.yaml`, not here.
 pub fn request_timeout_from_lookup(
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<Duration, RequestTimeoutError> {

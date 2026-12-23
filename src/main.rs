@@ -44,11 +44,11 @@
 //!
 //! What makes the absent state visible instead is `yadgar_dial`'s refresh loop,
 //! which logs at ERROR on every tick while a host has NEVER resolved —
-//! distinctly from the warning a blip gets. **That line reaches `kubectl logs`
-//! and nothing else today**: `dial` exports no metric for the never-resolved
-//! state, no chart here ships a `PrometheusRule`, and nothing shipping logs off
-//! the node. So the signal exists and is not yet alertable, which is the part of
-//! the crash loop this change genuinely removes.
+//! distinctly from the warning a blip gets. That line reaches `kubectl logs`,
+//! and `dial` also publishes the state as the gauge
+//! `yadgar_dial::UPSTREAM_NEVER_RESOLVED` (`yadgar_dial_upstream_never_resolved`),
+//! keyed by upstream. No chart here ships a `PrometheusRule` on it yet, so the
+//! signal is scrapeable but not yet alerted on.
 //!
 //! **The TRANSPORT is a different rule again, in BOTH directions, and it fails
 //! boot.** A CA bundle or a serving certificate that is missing, undecodable or
@@ -217,12 +217,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // `yadgarhq/config` renders into the `shared` ConfigMap, mounted at
     // `/etc/yadgar/config/shared/shared.yaml`. There is no compiled-in default
     // behind it any more: an absent, empty, or half-written document refuses the
-    // boot and names the file. The chart still sets TLS_ROTATION_POLL_SECS and
-    // TLS_ROTATION_SPLAY_MAX_SECS — this binary no longer reads either, but they
-    // stay so a rollout that lands this chart before this binary's digest still
-    // resolves a schedule on the old one. The runbook is `yadgarhq/deploy`'s
-    // MIGRATION_NOTES.md, steps 2a and 2b — NOT this repository's, which has no
-    // such section.
+    // boot and names the file.
     let config = rotate::Configuration::mounted();
 
     // THE WATCH SET, ASSEMBLED FROM THE RESOLVED CONFIGURATION AND BEFORE THE

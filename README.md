@@ -124,11 +124,10 @@ that generalises is whether a restart could change the outcome: a permanent gap
 authority) still fails boot, and a transient absence dials lazily.
 
 `yadgar-dial`'s re-resolution loop logs at ERROR on every tick while a host has
-NEVER resolved, distinctly from the warning a blip gets. **That line reaches
-`kubectl logs` and nothing else today** — `dial` exports no metric for the
-never-resolved state, this chart ships no `PrometheusRule`, and nothing ships
-logs off the node — so the signal exists and is not yet alertable. That is the
-part of the crash loop this change genuinely removes.
+NEVER resolved, distinctly from the warning a blip gets. `dial` also publishes
+the state as the gauge `yadgar_dial::UPSTREAM_NEVER_RESOLVED`
+(`yadgar_dial_upstream_never_resolved`), keyed by upstream. This chart ships no
+`PrometheusRule` on it yet, so the signal is scrapeable but not yet alerted on.
 
 ## SIGTERM, not SIGINT
 
@@ -239,7 +238,7 @@ cargo test     # the rules, over a fake tag-db; they need no engine
 | `LISTEN_TLS_KEY_FILE`                                    | unset                                                                | its private key                                                                                                                                                                                                                                                                                   |
 | `LISTEN_TLS_CLIENT_AUTH`                                 | required, no default (ADR-0854) — from `tls.clientAuth`              | exactly `off`, `optional` or `required`: whether a CALLER's certificate is verified. Absent or anything else refuses to boot; `optional`/`required` with `LISTEN_TLS_ENABLED=0` refuses too                                                                                                       |
 | `LISTEN_TLS_CLIENT_CA_FILE`                              | required by `optional`/`required` — from `tls.clientCaSecret`        | PEM bundle a caller's certificate is VERIFIED against; read at boot and watched (ADR-0523). Ignored, with a warning, under `off`                                                                                                                                                                  |
-| `TAG_DB_TLS_ENABLED`                                     | unset                                                                | exactly `1` to dial `tag-db` over TLS                                                                                                                                                                                                                                                             |
+| `TAG_DB_TLS_ENABLED`                                     | required, no default (ADR-0845) — from `tagDb.tls.enabled`           | exactly `1` (TLS) or `0` (cleartext); absent or anything else refuses to boot                                                                                                                                                                                                                     |
 | `TAG_DB_TLS_CA_FILE`                                     | unset                                                                | PEM bundle `tag-db` is VERIFIED against                                                                                                                                                                                                                                                           |
 | `TAG_DB_TLS_DOMAIN`                                      | unset                                                                | only when the certificate names something else                                                                                                                                                                                                                                                    |
 | `TAG_DB_TLS_CLIENT_CERT_FILE`                            | unset                                                                | the certificate this service PRESENTS to `tag-db` — mutual TLS (ADR-0516)                                                                                                                                                                                                                         |
@@ -254,9 +253,10 @@ reaches. Within the dial, `TAG_DB_TLS_CA_FILE` is how this service VERIFIES
 word, opposite directions. The rule holds across every service: `iam` reads
 `LISTEN_TLS_*` and `IAM_DB_TLS_*`.
 
-Both groups are **opt-in and off**, and every enable flag is exactly the string
-`1` — a permissive parse is how a setting meant to be off ends up on, and how a
-revert lever stops moving. A flag that is on with a file that is missing,
+Both enable flags are **required, with no default** (ADR-0845): each is exactly
+`1` (TLS) or `0` (cleartext), and anything else refuses the boot — a permissive
+parse is how a setting meant to be off ends up on, and how a revert lever stops
+moving. A flag that is on with a file that is missing,
 unreadable or unusable **refuses the boot naming the file**. It never falls back
 to cleartext.
 
