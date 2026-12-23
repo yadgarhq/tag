@@ -32,6 +32,9 @@
 
 /// The fake `tag-db` the service and deadline tests serve on loopback.
 pub mod fake_db;
+/// The read cache's test rig (S10): a real Valkey from `YADGAR_TEST_VALKEY`,
+/// and a `tag-db` fake whose vocabulary a curation write changes.
+pub mod read_cache;
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
@@ -94,6 +97,12 @@ pub fn cleartext_env() -> Vec<(&'static str, &'static str)> {
         ("LISTEN_KEEPALIVE_TIMEOUT_SECS", "10"),
         ("LISTEN_MAX_HEADER_LIST_BYTES", "16384"),
         ("LISTEN_MAX_CONNECTION_AGE_SECS", "1800"),
+        // THE READ CACHE (S10): all four required, also when it is disabled,
+        // at the `cache.*` defaults `chart/values.yaml` ships.
+        ("TAG_CACHE_ENABLED", "0"),
+        ("TAG_CACHE_TTL_SECONDS", "300"),
+        ("TAG_CACHE_MAX_ENTRY_BYTES", "16384"),
+        ("TAG_CACHE_TIMEOUT_MS", "25"),
     ]
 }
 

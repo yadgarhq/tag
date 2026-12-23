@@ -700,3 +700,44 @@ fn the_crate_has_no_sqlx_and_no_yadgar_store() {
         "D4: tag holds no store, but the dependency graph has {banned:?}"
     );
 }
+
+/// S10: every file the cache's Valkey hop read at boot joins the watch set
+/// (`rotate::with_cache`), so a renewed password or leaf restarts the pod; a
+/// disabled cache reads none and adds none. The password is the one hop file
+/// that needs no certificate to mint.
+#[test]
+fn the_cache_hop_files_join_the_watch_set_only_when_the_cache_is_on() {
+    let config = configuration("tlsRotation:\n  pollSeconds: 17\n  splayMaxSeconds: 941\n");
+    let password = std::env::temp_dir().join(format!("yadgar-tag-valkey-password-{}", unique()));
+    std::fs::write(&password, "a-test-password\n").unwrap();
+    let cache = |enabled: &str| {
+        let vars = [
+            ("TAG_CACHE_ENABLED", enabled.to_owned()),
+            ("TAG_CACHE_TTL_SECONDS", "300".to_owned()),
+            ("TAG_CACHE_MAX_ENTRY_BYTES", "16384".to_owned()),
+            ("TAG_CACHE_TIMEOUT_MS", "25".to_owned()),
+            ("YADGAR_VALKEY_ADDR", "valkey:6379".to_owned()),
+            ("VALKEY_TLS_ENABLED", "0".to_owned()),
+            (
+                "YADGAR_VALKEY_PASSWORD_FILE",
+                password.display().to_string(),
+            ),
+        ];
+        yadgar_tag::cache::Config::from_lookup(&|name| {
+            vars.iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+        })
+        .expect("a valid cache configuration")
+    };
+
+    assert_eq!(
+        rotate::with_cache(rotate::watch_set(None, None, &config), &cache("1")).watched(),
+        vec![config.path(), password.as_path()],
+    );
+    assert_eq!(
+        rotate::with_cache(rotate::watch_set(None, None, &config), &cache("0")).watched(),
+        vec![config.path()],
+    );
+    let _ = std::fs::remove_file(&password);
+}

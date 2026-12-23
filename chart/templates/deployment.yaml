@@ -1,3 +1,16 @@
+{{- /*
+  S10: THE CACHE'S VALKEY TLS SWITCH, checked only when the cache is on. It has
+  no chart default and no binary default (ADR-0845): with `cache.enabled` true,
+  `valkey.tls.enabled` must be a bare `true` or `false`, because a bare
+  truthiness test would read a string "false" as on and a missing key as off.
+  With the cache off nothing under `valkey` is read or rendered.
+*/}}
+{{- $cacheOn := and (kindIs "map" .Values.cache) (eq .Values.cache.enabled true) }}
+{{- $valkeyTls := false }}
+{{- if $cacheOn }}
+{{- if not (and (kindIs "map" .Values.valkey) (kindIs "map" .Values.valkey.tls) (hasKey .Values.valkey.tls "enabled") (kindIs "bool" .Values.valkey.tls.enabled)) }}{{ fail "valkey.tls.enabled must be set to true or false when cache.enabled is true; it renders VALKEY_TLS_ENABLED for the read cache's Valkey hop (ADR-0845, S10)" }}{{ end }}
+{{- $valkeyTls = .Values.valkey.tls.enabled }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -330,6 +343,46 @@ spec:
             - name: LISTEN_TLS_CLIENT_CA_FILE
               value: /var/run/config/client-ca/ca.crt
             {{- end }}
+            # THE READ CACHE (S10, ADR-1799). All four are rendered ALWAYS: the
+            # binary requires them with no compiled-in default (ADR-0569), also
+            # when the cache is off. The schema bounds each to the library's
+            # own range, so `int64` never meets a value it would mangle.
+            - name: TAG_CACHE_ENABLED
+              value: {{ ternary "1" "0" $cacheOn | quote }}
+            - name: TAG_CACHE_TTL_SECONDS
+              value: {{ .Values.cache.ttlSeconds | int64 | quote }}
+            - name: TAG_CACHE_MAX_ENTRY_BYTES
+              value: {{ .Values.cache.maxEntryBytes | int64 | quote }}
+            - name: TAG_CACHE_TIMEOUT_MS
+              value: {{ .Values.cache.timeoutMs | int64 | quote }}
+            {{- if $cacheOn }}
+            # THE CACHE'S VALKEY HOP, gateway's variable names (ADR-0845,
+            # ADR-0852). Rendered only with the cache on: a disabled cache reads
+            # none of them and dials nothing.
+            - name: YADGAR_VALKEY_ADDR
+              value: {{ required "valkey.addr is the host:port of the Valkey the read cache uses and must be set whenever cache.enabled is; see the chart's values.yaml" .Values.valkey.addr | quote }}
+            - name: VALKEY_TLS_ENABLED
+              value: {{ ternary "1" "0" $valkeyTls | quote }}
+            {{- if $valkeyTls }}
+            # THE ONLY TRUST STORE FOR THE CACHE HOP. A PATH, never a PEM (D80).
+            - name: VALKEY_TLS_CA_FILE
+              value: /var/run/config/valkey-ca/ca.pem
+            # WHO THIS SERVICE IS TO VALKEY: its own leaf (plan P8,
+            # `tag-client-tls`). REQUIRED over TLS: the estate Valkey runs
+            # `clientAuth: "required"`, so a hop without the leaf is refused at
+            # the handshake, and the render refuses it first, by name.
+            - name: VALKEY_TLS_CLIENT_CERT_FILE
+              value: /var/run/secrets/valkey-client-cert/client.crt
+            - name: VALKEY_TLS_CLIENT_KEY_FILE
+              value: /var/run/secrets/valkey-client-cert/client.key
+            {{- end }}
+            {{- if .Values.valkey.passwordSecret }}
+            # A PATH, never the value (D80). The library refuses the boot,
+            # naming this variable, if the file is unreadable or empty.
+            - name: YADGAR_VALKEY_PASSWORD_FILE
+              value: /var/run/secrets/valkey/password
+            {{- end }}
+            {{- end }}
           # This service does NOT wait for tag-db before listening, so the port
           # opening means "process up", not "dependency healthy" — deliberately.
           # Blocking startup on a -db that is still migrating would turn one
@@ -528,6 +581,24 @@ spec:
               mountPath: /var/run/config/client-ca
               readOnly: true
             {{- end }}
+            {{- if $cacheOn }}
+            {{- if .Values.valkey.passwordSecret }}
+            # DIRECTORY MOUNTS, never subPath, as every mount above: the
+            # library reads these files once, and a renewed one reaches it only
+            # through the ADR-0523 restart the watcher makes on a change.
+            - name: valkey-password
+              mountPath: /var/run/secrets/valkey
+              readOnly: true
+            {{- end }}
+            {{- if $valkeyTls }}
+            - name: valkey-ca
+              mountPath: /var/run/config/valkey-ca
+              readOnly: true
+            - name: valkey-client-cert
+              mountPath: /var/run/secrets/valkey-client-cert
+              readOnly: true
+            {{- end }}
+            {{- end }}
       volumes:
         # The ConfigMap `yadgarhq/config` renders, same reasoning as the mount
         # above: unconditional, a directory, never optional.
@@ -626,4 +697,39 @@ spec:
             items:
               - key: {{ required "tls.clientCaSecretKey names the key inside tls.clientCaSecret that holds the CA bundle and must be set whenever tls.clientCaSecret is; see the chart's values.yaml" .Values.tls.clientCaSecretKey | quote }}
                 path: ca.crt
+        {{- end }}
+        {{- if $cacheOn }}
+        {{- if .Values.valkey.passwordSecret }}
+        # OPTIONAL, as gateway's: a missing Secret mounts an empty directory,
+        # and the binary exits naming YADGAR_VALKEY_PASSWORD_FILE rather than
+        # leaving the pod in ContainerCreating. It never dials without it.
+        - name: valkey-password
+          secret:
+            secretName: {{ .Values.valkey.passwordSecret | quote }}
+            optional: true
+            items:
+              - key: {{ required "valkey.passwordSecretKey names the key inside valkey.passwordSecret that holds the Valkey password and must be set whenever valkey.passwordSecret is; see the chart's values.yaml" .Values.valkey.passwordSecretKey | quote }}
+                path: password
+        {{- end }}
+        {{- if $valkeyTls }}
+        # ONE KEY, not the whole Secret: Valkey's serving Secret also holds
+        # its private key, which this pod must never read. OPTIONAL for the
+        # reason above: the binary names VALKEY_TLS_CA_FILE.
+        - name: valkey-ca
+          secret:
+            secretName: {{ required "valkey.tls.caSecret holds the CA bundle the read cache's Valkey is verified against and must be set whenever cache.enabled and valkey.tls.enabled are; see the chart's values.yaml" .Values.valkey.tls.caSecret | quote }}
+            optional: true
+            items:
+              - key: {{ required "valkey.tls.caSecretKey names the key inside valkey.tls.caSecret that holds the CA bundle and must be set whenever cache.enabled and valkey.tls.enabled are; see the chart's values.yaml" .Values.valkey.tls.caSecretKey | quote }}
+                path: ca.pem
+        - name: valkey-client-cert
+          secret:
+            secretName: {{ required "valkey.tls.clientCertSecret names the Secret holding the client leaf tag presents to the read cache's Valkey, which requires one (plan P8: tag-client-tls); it must be set whenever cache.enabled and valkey.tls.enabled are; see the chart's values.yaml" .Values.valkey.tls.clientCertSecret | quote }}
+            optional: true
+            items:
+              - key: {{ required "valkey.tls.clientCertSecretKey names the key inside valkey.tls.clientCertSecret that holds the client certificate and must be set whenever valkey.tls.clientCertSecret is; see the chart's values.yaml" .Values.valkey.tls.clientCertSecretKey | quote }}
+                path: client.crt
+              - key: {{ required "valkey.tls.clientKeySecretKey names the key inside valkey.tls.clientCertSecret that holds the client private key and must be set whenever valkey.tls.clientCertSecret is; see the chart's values.yaml" .Values.valkey.tls.clientKeySecretKey | quote }}
+                path: client.key
+        {{- end }}
         {{- end }}

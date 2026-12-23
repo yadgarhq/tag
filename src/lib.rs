@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod normalise;
 pub mod rotate;
 pub mod serve;

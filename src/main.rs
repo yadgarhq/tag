@@ -58,6 +58,7 @@
 //! Dialling or listening in cleartext instead is the silent downgrade this whole
 //! change exists to remove, so there is no path here that does it.
 
+use yadgar_tag::cache;
 use yadgar_tag::rotate;
 use yadgar_tag::serve;
 use yadgar_tag::upstream::{self, UpstreamTls, TAG_DB};
@@ -220,6 +221,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // boot and names the file.
     let config = rotate::Configuration::mounted();
 
+    // S10: `TAG_CACHE_*` (required, also when off) and the Valkey hop when on.
+    // A mistake refuses the boot by name; an unreachable Valkey never does.
+    let cache_config = cache::Config::from_env().map_err(|e| e.to_string())?;
+
     // THE WATCH SET, ASSEMBLED FROM THE RESOLVED CONFIGURATION AND BEFORE THE
     // DIAL (ADR-0523). The baseline is the bytes each file held when this
     // process read them, and every entry is hashed as `watch_set` folds it —
@@ -236,7 +241,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // test spawned this binary then, so deleting either compiled and passed
     // everything. The list lives in `rotate::watch_set` now and
     // `tests/assembly.rs` calls it.
-    let watch_inputs = rotate::watch_set(tls.as_ref(), db_tls.as_ref(), &config);
+    let watch_inputs = rotate::with_cache(
+        rotate::watch_set(tls.as_ref(), db_tls.as_ref(), &config),
+        &cache_config,
+    );
 
     // READ FROM THE SAME DOCUMENT THE WATCH SET JUST JOINED, whether or not any
     // TLS is configured. A value the document names and this binary cannot use
@@ -258,13 +266,16 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         reresolve_secs = yadgar_dial::reresolve_interval().as_secs(),
         tls = db_tls.is_some(),
         request_timeout_secs = request_timeout.as_secs(),
+        read_cache = cache_config.enabled(),
         "connected to tag-db"
     );
+    let read_cache = cache::ReadCache::new(cache_config);
 
     boot::serve_until_drained(
         server,
         tls,
         channel,
+        read_cache,
         request_timeout,
         watch_inputs,
         schedule,

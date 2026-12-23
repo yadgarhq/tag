@@ -168,6 +168,54 @@ tagDb:
     # travels with them.
     clientKeySecretKey: tls.key
 
+# THE READ CACHE IN FRONT OF tag-db (S10, ADR-1799, ADR-1800). The answers of
+# a read-only ResolveTags, BatchGetTags and ExpandTags are kept in the shared
+# Valkey through the D19 cache library (`yadgar-cache`), and a vocabulary
+# epoch there is bumped after every PromoteTag, AliasTag and RetireTag. The
+# cache FAILS OPEN: an unreachable Valkey is a read of tag-db, never an error
+# and never a refused boot.
+#
+# All four render as `TAG_CACHE_*`, which the binary requires with no
+# compiled-in default (ADR-0569), ALSO WHEN THE CACHE IS OFF. The schema types
+# and bounds each one to the library's own parse. Their classification under
+# ADR-0705 is the plan's P7.
+cache:
+  # OFF BY DEFAULT until the parent wires the hop: the `tag-client-tls` leaf
+  # and tag's line in platform's `valkey-ingress` (plan P8). Off renders none
+  # of the `valkey` block below and dials nothing.
+  enabled: false
+  # How long an entry lives, in seconds (1 to 2,592,000). It is the bound on a
+  # stale answer when an epoch bump fails after a committed curation write:
+  # at most this plus `timeoutMs`.
+  ttlSeconds: 300
+  # The largest answer written, in bytes (64 to 1,048,576). A larger one is
+  # served and not cached. A tag answer is a few hundred bytes (the cache
+  # library plan's "Budget" table).
+  maxEntryBytes: 16384
+  # The bound on one cache call, in milliseconds (1 to 1,000), from the cache
+  # library plan's table. A call that takes longer is a miss and reads tag-db.
+  timeoutMs: 25
+
+# THE VALKEY HOP OF THE CACHE, read only when `cache.enabled` is true. The
+# variable names are gateway's (ADR-0845, ADR-0852), so this block mirrors
+# gateway's `valkey` and `rateLimit` keys.
+valkey:
+  # `host:port`. With `valkey.tls.enabled` the library dials the host on the
+  # estate's fixed TLS port 6380, and the port given here is ignored.
+  addr: valkey:6379
+  # The Secret the platform bootstrap job mints, and the key in it. Mounted as
+  # a FILE (YADGAR_VALKEY_PASSWORD_FILE), never put in the environment (D80).
+  # An empty `passwordSecret` renders no password and the client sends no AUTH.
+  passwordSecret: valkey-password
+  passwordSecretKey: password
+  # `valkey.tls` IS DELIBERATELY ABSENT (ADR-0845, ADR-0705): its keys sit
+  # under `tls` and carry no default. With `cache.enabled` true the render
+  # refuses unless `valkey.tls.enabled` is a bare `true` or `false`. With
+  # `true` it also needs `caSecret` and `caSecretKey` (the authority that
+  # signed Valkey's certificate, mounted as one key), and the client leaf
+  # `clientCertSecret` with `clientCertSecretKey` and `clientKeySecretKey`
+  # (the estate Valkey requires one; plan P8 names `tag-client-tls`).
+
 # The TRANSPORT THIS SERVICE SERVES, which is the other half of `tagDb.tls`
 # above: that one encrypts the hop this pod DIALS, this one encrypts the hop the
 # gateway dials to reach this pod. Both halves have to exist before either is

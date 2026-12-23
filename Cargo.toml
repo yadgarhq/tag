@@ -69,6 +69,13 @@ yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v
 # is that anything every service needs is implemented once.
 yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.2.39" }
 yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.2.22", features = ["grpc"] }
+# The D19 cache library (S10, ADR-1799, ADR-1800): the read cache in front of
+# tag-db, its keys, its epoch and its `yadgar_tag_cache_*` metrics. Pinned by a
+# published tag (ADR-0526). v0.0.4 was the first release carrying C3 (TLS on
+# the Valkey hop) and C4 (random-token epochs, ADR-1811); v0.0.5 adds the
+# reconnect fix (yaadgaar #1119), after which `ready()` means "holds a
+# connection that has not yet failed a call".
+yadgar-cache = { git = "https://github.com/yadgarhq/cache.git", tag = "v0.0.5" }
 prost = "0.14"
 prost-types = "0.14"
 tokio = { version = "1", features = [

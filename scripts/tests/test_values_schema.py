@@ -78,11 +78,22 @@ RESERVED = ("global",)
 # adopter NAMES its Secret, and a verifying `tls.clientAuth` without one is a
 # render-check refusal (B-U5). `tls.clientAuth` itself left this tuple in B-U5
 # for REQUIRED_NO_DEFAULT below.
+#
+# The six `valkey.tls.*` keys (S10, the read cache's Valkey hop): values.yaml
+# ships no default under `tls` (ADR-0845, ADR-0705), and the template reads
+# them only when `cache.enabled` is true, refusing the render by name when
+# `valkey.tls.enabled` is not a bare boolean.
 EXTRAS = (
     "image.digest",
     "networkPolicy.scrapeFrom.namespace",
     "tls.clientCaSecret",
     "tls.clientCaSecretKey",
+    "valkey.tls.enabled",
+    "valkey.tls.caSecret",
+    "valkey.tls.caSecretKey",
+    "valkey.tls.clientCertSecret",
+    "valkey.tls.clientCertSecretKey",
+    "valkey.tls.clientKeySecretKey",
 )
 
 # `values.yaml` paths where the schema stops descending and declares the whole
@@ -125,6 +136,19 @@ BOOLEAN_SWITCHES = ("tls.enabled", "tagDb.tls.enabled")
 # `server.limits.*` (ADR-1006): the bounds are `yadgar_lifecycle`'s
 # `ServerLimits::*` ranges; `tests/chart_server_limits.rs` holds them to the
 # pinned crate.
+# THE READ CACHE'S TYPED LEAVES (S10, ADR-1799). The plan asks for
+# schema-validated cache knobs, so each is typed, and the integers are bounded
+# to the ranges `yadgar-cache` parses (`tests/chart_cache.rs` holds them to the
+# pinned library). NONE IS `required`: each ships a default in values.yaml
+# except `valkey.tls.enabled`, which has none and is refused by the template
+# when the cache is on. Their ADR-0705 classification is the plan's P7.
+OPTIONAL_BOOLEAN_SWITCHES = ("cache.enabled", "valkey.tls.enabled")
+OPTIONAL_BOUNDED_INTEGER = {
+    "cache.ttlSeconds": (1, 2592000),
+    "cache.maxEntryBytes": (64, 1048576),
+    "cache.timeoutMs": (1, 1000),
+}
+
 REQUIRED_BOUNDED_INTEGER = {
     "tagDb.requestTimeoutSeconds": (14, 59),
     "server.limits.maxConcurrentStreams": (1, 10000),
@@ -243,7 +267,7 @@ def leaf_type_violations(node: dict, prefix: str = "") -> list[str]:
     """
     violations = []
     for key in ("type", "enum", "default"):
-        if key in node and prefix not in BOOLEAN_SWITCHES and prefix not in REQUIRED_BOUNDED_INTEGER:
+        if key in node and prefix not in BOOLEAN_SWITCHES and prefix not in REQUIRED_BOUNDED_INTEGER and prefix not in OPTIONAL_BOOLEAN_SWITCHES and prefix not in OPTIONAL_BOUNDED_INTEGER:
             violations.append(key)
     if "required" in node:
         required_paths = {f"{prefix}.{name}" if prefix else name for name in node["required"]}
@@ -312,6 +336,8 @@ def test_the_retained_leaves_are_untyped_task_ships_none():
     for path in schema_leaves(schema["properties"]):
         if path in RESERVED or path in BOOLEAN_SWITCHES or path in REQUIRED_BOUNDED_INTEGER:
             continue
+        if path in OPTIONAL_BOOLEAN_SWITCHES or path in OPTIONAL_BOUNDED_INTEGER:
+            continue
         leaf = schema
         for step in path.split("."):
             leaf = leaf["properties"][step]
@@ -340,6 +366,30 @@ def test_the_boolean_switches_are_typed_boolean():
         for step in path.split("."):
             leaf = leaf["properties"][step]
         assert leaf == {"type": "boolean"}, path
+
+
+def test_the_cache_knobs_are_typed_bounded_and_not_required():
+    schema = load_schema()
+
+    def parent_and_leaf(path):
+        *parents, leaf_key = path.split(".")
+        cursor = schema
+        for step in parents:
+            cursor = cursor["properties"][step]
+        return cursor, leaf_key
+
+    for path, (minimum, maximum) in OPTIONAL_BOUNDED_INTEGER.items():
+        cursor, leaf_key = parent_and_leaf(path)
+        assert cursor["properties"][leaf_key] == {
+            "type": "integer",
+            "minimum": minimum,
+            "maximum": maximum,
+        }, path
+        assert leaf_key not in cursor.get("required", []), path
+    for path in OPTIONAL_BOOLEAN_SWITCHES:
+        cursor, leaf_key = parent_and_leaf(path)
+        assert cursor["properties"][leaf_key] == {"type": "boolean"}, path
+        assert leaf_key not in cursor.get("required", []), path
 
 
 def test_every_required_no_default_key_has_no_default_in_values_yaml():
