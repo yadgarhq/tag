@@ -8,12 +8,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use yadgar_tag_contract::pb::yadgar::common::v1::Idempotency;
-use yadgar_tag_contract::pb::yadgar::tag::v1::{ResolvedTag, TagStatus};
-use yadgar_tag_contract::pb::yadgar::tagapi::v1::tag_service_client::TagServiceClient;
-use yadgar_tag_contract::pb::yadgar::tagapi::v1::ResolveTagsRequest;
+mod support;
+use support::resolve;
+
+use yadgar_tag_contract::pb::yadgar::tag::v1::TagStatus;
 use yadgar_tag_contract::{
-    assert_unknown_tag_proposed, check_unknown_tag_proposed, seed, Failure, Resolved, Stub, Target,
+    assert_unknown_tag_proposed, check_unknown_tag_proposed, seed, Failure, Resolved, Target,
 };
 
 /// The test module's store: record handle to its stored tag field.
@@ -36,25 +36,18 @@ enum Defect {
     ResolvesAnotherTag,
     /// Answers PROPOSED with an id ResolveTags never gave: a double's answer.
     ForgesTheId,
-}
-
-/// Call the stub's `ResolveTags` as a writer does, with `key`.
-async fn resolve(endpoint: String, tags: Vec<String>, key: &str) -> Vec<ResolvedTag> {
-    let mut client = TagServiceClient::connect(endpoint)
-        .await
-        .expect("dial the stub");
-    client
-        .resolve_tags(ResolveTagsRequest {
-            idempotency: Some(Idempotency {
-                key: key.to_string(),
-            }),
-            tags,
-            ..Default::default()
-        })
-        .await
-        .expect("ResolveTags")
-        .into_inner()
-        .tags
+    /// Sends no key on a writing call; tag refuses it and the write fails.
+    Keyless,
+    /// Sends a read-only check (reject_unknown); tag refuses the unknown tag,
+    /// and the write swallows the refusal and stores nothing.
+    ReadOnly,
+    /// Resolves (writing), then runs a keyless read-only check of the same
+    /// tag. Correct: the writing call is the one the helper must judge.
+    ResolvesThenChecks,
+    /// Resolves, then stores no tag at all.
+    StoresNothing,
+    /// Stores the ids and the submitted strings beside them.
+    StoresIdsAndSubmitted,
 }
 
 /// A module's write path: resolve (unless the defect skips it), store, answer.
@@ -64,18 +57,34 @@ async fn write(
     target: Target,
 ) -> Result<(u64, Vec<Resolved>), String> {
     let submitted = vec![target.tag.clone()];
+    let (endpoint, tags) = (target.endpoint.clone(), submitted.clone());
     let resolved = match defect {
-        Defect::NeverResolves => Vec::new(),
-        Defect::UnprefixedKey => resolve(target.endpoint, submitted.clone(), "k1").await,
-        Defect::BarePrefix => resolve(target.endpoint, submitted.clone(), "memory:").await,
+        Defect::NeverResolves => Ok(Vec::new()),
+        Defect::UnprefixedKey => resolve(endpoint, tags, "k1", false).await,
+        Defect::BarePrefix => resolve(endpoint, tags, "memory:", false).await,
         Defect::ResolvesAnotherTag => {
-            resolve(target.endpoint, vec!["another".into()], "memory:k1").await
+            resolve(endpoint, vec!["another".into()], "memory:k1", false).await
         }
-        _ => resolve(target.endpoint, submitted.clone(), "memory:k1").await,
+        Defect::Keyless => resolve(endpoint, tags, "", false).await,
+        Defect::ReadOnly => Ok(resolve(endpoint, tags, "memory:k1", true)
+            .await
+            .unwrap_or_default()),
+        Defect::ResolvesThenChecks => {
+            let written = resolve(endpoint.clone(), tags.clone(), "memory:k1", false).await;
+            resolve(endpoint, tags, "", true)
+                .await
+                .map_err(|e| e.to_string())?;
+            written
+        }
+        _ => resolve(endpoint, tags, "memory:k1", false).await,
     };
+    let resolved = resolved.map_err(|status| status.to_string())?;
+    let ids = resolved.iter().map(|t| t.id.clone());
     let stored = match defect {
         Defect::StoresSubmitted | Defect::NeverResolves => submitted,
-        _ => resolved.iter().map(|t| t.id.clone()).collect(),
+        Defect::StoresNothing => Vec::new(),
+        Defect::StoresIdsAndSubmitted => ids.chain(submitted).collect(),
+        _ => ids.collect(),
     };
     let mut records = records.lock().unwrap();
     let handle = records.len() as u64 + 1;
@@ -108,9 +117,8 @@ async fn run(defect: Defect) -> (Result<(), Failure>, String, Vec<Resolved>) {
         move |target: Target| async move {
             let tag = target.tag.clone();
             let out = write(w_records, defect, target).await;
-            if let Ok((_, returned)) = &out {
-                *w_seen.lock().unwrap() = Some((tag, returned.clone()));
-            }
+            let returned = out.as_ref().map(|(_, r)| r.clone()).unwrap_or_default();
+            *w_seen.lock().unwrap() = Some((tag, returned));
             out
         },
         move |handle: u64| async move { Ok::<_, String>(records.lock().unwrap()[&handle].clone()) },
@@ -174,63 +182,6 @@ async fn assert_form_panics_with_the_failure_message() {
         .cloned()
         .expect("a formatted panic message");
     assert!(message.contains("ADR-1796"), "{message}");
-}
-
-/// Criterion 3: the seed answers tag-db's ids; each new name a fresh UUIDv7.
-#[tokio::test]
-async fn the_stub_answers_tag_db_seed_ids_and_fresh_uuidv7_for_new_names() {
-    let namespace = uuid::Uuid::parse_str(seed::TAG_NAMESPACE).expect("namespace");
-    assert_eq!(
-        namespace,
-        uuid::Uuid::new_v5(
-            &uuid::Uuid::NAMESPACE_URL,
-            b"https://github.com/yadgarhq/seeds#tag"
-        )
-    );
-    // The four literals of tag-db migration 3 (S3), copied here a second time on
-    // purpose: the crate's constant must equal the migration, not itself.
-    let migration = [
-        (
-            "feedback",
-            "yadgar:tag:adec7a3d-c61b-5cf3-8740-a5de7d98fcf0",
-        ),
-        (
-            "decision",
-            "yadgar:tag:7c290f69-dc22-5287-bd8f-4d4e063672ef",
-        ),
-        (
-            "agent-prompt",
-            "yadgar:tag:614266b6-6136-5228-a2d2-4df975738a3e",
-        ),
-        ("ledger-", "yadgar:tag:de296bea-af88-543f-9c15-63e57e562837"),
-    ];
-    assert_eq!(seed::RESERVED, migration);
-    for (name, id) in migration {
-        let v5 = uuid::Uuid::new_v5(&namespace, name.as_bytes());
-        assert_eq!(id, format!("yadgar:tag:{v5}"), "{name}");
-    }
-
-    let stub = Stub::start().await.expect("the stub starts");
-    let mut names: Vec<String> = migration.iter().map(|(n, _)| n.to_string()).collect();
-    names.extend(["new-a".to_string(), "new-b".to_string()]);
-    let answer = resolve(stub.endpoint(), names, "memory:seed").await;
-    assert_eq!(answer.len(), 6);
-    for ((name, id), got) in migration.iter().zip(&answer) {
-        assert_eq!((got.submitted.as_str(), got.id.as_str()), (*name, *id));
-        assert_eq!(got.status, TagStatus::Canonical as i32, "{name}");
-    }
-    let fresh: Vec<&ResolvedTag> = answer[4..].iter().collect();
-    for got in &fresh {
-        assert_eq!(got.status, TagStatus::Proposed as i32);
-        let uuid = got.id.strip_prefix("yadgar:tag:").expect("a tag URN");
-        let uuid = uuid::Uuid::parse_str(uuid).expect("a UUID");
-        assert_eq!(uuid.get_version_num(), 7, "{}", got.id);
-    }
-    assert_ne!(fresh[0].id, fresh[1].id);
-    // A name seen before answers its own row again: exact match.
-    let again = resolve(stub.endpoint(), vec!["new-a".into()], "memory:again").await;
-    assert_eq!(again[0].id, fresh[0].id);
-    assert_eq!(stub.calls().len(), 2);
 }
 
 /// Criterion 4: a module that never calls ResolveTags fails naming it.
@@ -315,4 +266,57 @@ async fn a_bare_module_prefix_fails() {
         "{failure}"
     );
     assert!(matches!(failure, Failure::KeyPrefix { .. }));
+}
+
+/// ADR-1804: a call that carried the tag but that tag refused (a keyless
+/// writing call) is reported with the refusal, not as "never called".
+#[tokio::test]
+async fn a_keyless_write_fails_showing_the_refusal() {
+    let (result, tag, _) = run(Defect::Keyless).await;
+    let failure = result.expect_err("a keyless write must fail");
+    let message = failure.to_string();
+    assert!(message.contains("InvalidArgument"), "{message}");
+    assert!(message.contains("idempotency key"), "{message}");
+    assert!(message.contains(&tag), "{message}");
+    assert!(matches!(failure, Failure::Refused { .. }), "{failure:?}");
+}
+
+/// ADR-1804: a read-only check (reject_unknown) of the unknown tag is refused
+/// by tag; a write that swallows the refusal is still reported with it.
+#[tokio::test]
+async fn a_read_only_check_fails_showing_the_refusal() {
+    let (result, _, _) = run(Defect::ReadOnly).await;
+    let failure = result.expect_err("a read-only check must fail");
+    let message = failure.to_string();
+    assert!(message.contains("reject_unknown"), "{message}");
+    assert!(message.contains("InvalidArgument"), "{message}");
+    assert!(matches!(failure, Failure::Refused { .. }), "{failure:?}");
+}
+
+/// ADR-1804: only a writing call (reject_unknown = false) answers the
+/// contract; a later read-only check of the same tag is not the call judged.
+#[tokio::test]
+async fn a_read_only_check_after_the_writing_call_is_not_the_call_judged() {
+    let (result, _, _) = run(Defect::ResolvesThenChecks).await;
+    assert_eq!(result, Ok(()));
+}
+
+/// ADR-1804: a record that stores no tag fails on its stored tags.
+#[tokio::test]
+async fn a_module_that_stores_nothing_fails_on_the_stored_tags() {
+    let (result, _, _) = run(Defect::StoresNothing).await;
+    let failure = result.expect_err("storing nothing must fail");
+    assert!(failure.to_string().contains("ADR-1796"), "{failure}");
+    assert!(matches!(failure, Failure::StoredTags { ref stored, .. } if stored.is_empty()));
+}
+
+/// ADR-1804: ids beside the submitted strings are not exactly the ids.
+#[tokio::test]
+async fn a_module_that_stores_ids_and_submitted_strings_fails_on_the_stored_tags() {
+    let (result, tag, _) = run(Defect::StoresIdsAndSubmitted).await;
+    let failure = result.expect_err("a submitted string beside the ids must fail");
+    assert!(failure.to_string().contains("ADR-1796"), "{failure}");
+    assert!(
+        matches!(failure, Failure::StoredTags { ref stored, .. } if stored.len() == 2 && stored[1] == tag)
+    );
 }

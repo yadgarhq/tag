@@ -4,26 +4,28 @@
 //! test's own process: the in-memory `tag-db` (`store`), and in front of it the
 //! production `yadgar_tag::service::Tag`, so normalisation, the keyless-write
 //! refusal and the restoring of each `submitted` spelling are the code `tag`
-//! runs. A recorder in front of `Tag` keeps every `ResolveTags` request as the
-//! writer sent it, and the answer it got (plans/the-tag-module.md, "The D51
-//! contract test": an in-process TagService that "records each call").
+//! runs. A recorder in front of `Tag` logs every call, of every RPC, as the
+//! caller sent it, and the answer it got (plans/the-tag-module.md, "The D51
+//! contract test": an in-process TagService that "records each call";
+//! ADR-1804 widens the log to every RPC). A fault hook answers a chosen status
+//! per RPC (`fault`).
 //!
 //! **THE WIRE IS THE BOUNDARY.** A writer generates `tagapi` types from its own
 //! vendored proto, so its Rust types are not this crate's. It dials
 //! [`Stub::endpoint`] with its own client, as it dials `tag` in production.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
-use tonic::{Code, Request, Response, Status};
+use tonic::Code;
 use yadgar_tag::pb::yadgar::tag::v1::tag_db_service_server::TagDbServiceServer;
 use yadgar_tag::pb::yadgar::tagapi::v1 as api;
-use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::{TagService, TagServiceServer};
+use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagServiceServer;
 use yadgar_tag::service::Tag;
 
 use crate::store::MemoryTagDb;
@@ -32,104 +34,15 @@ use crate::store::MemoryTagDb;
 /// default. Loopback answers in microseconds, so it never cuts a call.
 const CEILING: Duration = Duration::from_secs(14); // ADR-0569-EXCEPTION(TF): test-fixture value inside a test double, never configuration — the stub is not deployed.
 
-/// One `ResolveTags` call the stub received.
-#[derive(Debug, Clone)]
-pub struct Call {
-    /// The request exactly as the writer sent it: tags as submitted, the key.
-    pub request: api::ResolveTagsRequest,
-    /// The answer: the response, or the refusal's code and message.
-    pub answer: Result<api::ResolveTagsResponse, (Code, String)>,
-}
+mod fault;
+mod log;
+mod recording;
 
-impl Call {
-    /// The idempotency key the writer sent, empty when it sent none.
-    pub fn key(&self) -> &str {
-        self.request
-            .idempotency
-            .as_ref()
-            .map_or("", |i| i.key.as_str())
-    }
-}
+pub use fault::Times;
+pub use log::{Call, Exchange, Logged, Rpc};
 
-type Seen = Arc<Mutex<Vec<Call>>>;
-
-/// The recorder in front of the real `Tag`.
-struct Recording {
-    inner: Tag,
-    seen: Seen,
-}
-
-#[tonic::async_trait]
-impl TagService for Recording {
-    // observe-coverage: exempt — test double inside a writer's test process, never deployed; it delegates to the real Tag handler, which opens its own Call.
-    async fn resolve_tags(
-        &self,
-        request: Request<api::ResolveTagsRequest>,
-    ) -> Result<Response<api::ResolveTagsResponse>, Status> {
-        let sent = request.get_ref().clone();
-        let answer = self.inner.resolve_tags(request).await;
-        let call = Call {
-            request: sent,
-            answer: match &answer {
-                Ok(response) => Ok(response.get_ref().clone()),
-                Err(status) => Err((status.code(), status.message().to_string())),
-            },
-        };
-        self.seen
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(call);
-        answer
-    }
-
-    // observe-coverage: exempt — test double inside a writer's test process, never deployed; it delegates to the real Tag handler, which opens its own Call.
-    async fn batch_get_tags(
-        &self,
-        request: Request<api::BatchGetTagsRequest>,
-    ) -> Result<Response<api::BatchGetTagsResponse>, Status> {
-        self.inner.batch_get_tags(request).await
-    }
-
-    // observe-coverage: exempt — test double inside a writer's test process, never deployed; it delegates to the real Tag handler, which opens its own Call.
-    async fn expand_tags(
-        &self,
-        request: Request<api::ExpandTagsRequest>,
-    ) -> Result<Response<api::ExpandTagsResponse>, Status> {
-        self.inner.expand_tags(request).await
-    }
-
-    // observe-coverage: exempt — test double inside a writer's test process, never deployed; it delegates to the real Tag handler, which opens its own Call.
-    async fn list_tags(
-        &self,
-        request: Request<api::ListTagsRequest>,
-    ) -> Result<Response<api::ListTagsResponse>, Status> {
-        self.inner.list_tags(request).await
-    }
-
-    // observe-coverage: exempt — test double inside a writer's test process, never deployed; it delegates to the real Tag handler, which opens its own Call.
-    async fn promote_tag(
-        &self,
-        request: Request<api::PromoteTagRequest>,
-    ) -> Result<Response<api::PromoteTagResponse>, Status> {
-        self.inner.promote_tag(request).await
-    }
-
-    // observe-coverage: exempt — test double inside a writer's test process, never deployed; it delegates to the real Tag handler, which opens its own Call.
-    async fn alias_tag(
-        &self,
-        request: Request<api::AliasTagRequest>,
-    ) -> Result<Response<api::AliasTagResponse>, Status> {
-        self.inner.alias_tag(request).await
-    }
-
-    // observe-coverage: exempt — test double inside a writer's test process, never deployed; it delegates to the real Tag handler, which opens its own Call.
-    async fn retire_tag(
-        &self,
-        request: Request<api::RetireTagRequest>,
-    ) -> Result<Response<api::RetireTagResponse>, Status> {
-        self.inner.retire_tag(request).await
-    }
-}
+use fault::Faults;
+use recording::{Recording, Seen};
 
 /// Why the stub could not start.
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +57,7 @@ pub enum StartError {
 pub struct Stub {
     addr: SocketAddr,
     seen: Seen,
+    faults: Arc<Faults>,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -178,9 +92,11 @@ impl Stub {
             .await
             .map_err(|e| StartError::Dial(e.to_string()))?;
         let seen = Seen::default();
+        let faults = Arc::new(Faults::default());
         let recording = Recording {
             inner: Tag::new(channel, CEILING),
             seen: seen.clone(),
+            faults: faults.clone(),
         };
         let (listener, addr) = loopback().await?;
         let api = tokio::spawn(async move {
@@ -192,6 +108,7 @@ impl Stub {
         Ok(Self {
             addr,
             seen,
+            faults,
             tasks: [db, api],
         })
     }
@@ -201,8 +118,46 @@ impl Stub {
         format!("http://{}", self.addr)
     }
 
-    /// Every `ResolveTags` call so far, in arrival order.
+    /// Every call so far, of every RPC, in arrival order (ADR-1804).
     pub fn calls(&self) -> Vec<Call> {
         self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The `ResolveTags` calls so far, in arrival order.
+    pub fn resolve_calls(
+        &self,
+    ) -> Vec<Exchange<api::ResolveTagsRequest, api::ResolveTagsResponse>> {
+        self.calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::ResolveTags(e) => Some(e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The `BatchGetTags` calls so far, in arrival order.
+    pub fn batch_get_calls(
+        &self,
+    ) -> Vec<Exchange<api::BatchGetTagsRequest, api::BatchGetTagsResponse>> {
+        self.calls()
+            .into_iter()
+            .filter_map(|c| match c {
+                Call::BatchGetTags(e) => Some(e),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Answer `rpc` with `code` and `message` instead of the real answer, for
+    /// the next call or for every call (ADR-1804). The faulted call reaches
+    /// neither `Tag` nor the store, and it is logged with this status.
+    pub fn fail(&self, rpc: Rpc, code: Code, message: impl Into<String>, times: Times) {
+        self.faults.set(rpc, code, message.into(), times);
+    }
+
+    /// Remove the fault set for `rpc`.
+    pub fn heal(&self, rpc: Rpc) {
+        self.faults.clear(rpc);
     }
 }

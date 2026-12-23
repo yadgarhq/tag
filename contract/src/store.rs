@@ -6,11 +6,18 @@
 //! prefix match, no alias and no usage count here. A reserved name answers
 //! CANONICAL with its seeded id; a name seen before answers its row again; any
 //! other name is inserted PROPOSED with a fresh `yadgar:tag:<uuidv7>`.
+//!
+//! `BatchGetTags` reads the same rows (ADR-1804), so a reader's test can show
+//! names for the ids its writes stored: each known id answers its row (name,
+//! status, `is_prefix`, `is_reserved`), in request order and once per id, and
+//! an id no row has is listed in `unknown_ids`, not refused (`tag.proto`). The
+//! stub has no ALIAS row, so no alias target is ever appended.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use tonic::{Request, Response, Status};
+use yadgar_tag::pb::yadgar::common::v1::Meta;
 use yadgar_tag::pb::yadgar::tag::v1 as db;
 use yadgar_tag::pb::yadgar::tag::v1::tag_db_service_server::TagDbService;
 
@@ -19,8 +26,8 @@ use crate::seed;
 /// The one answer every RPC but `ResolveTags` gives.
 fn outside_the_stub(rpc: &str) -> Status {
     Status::unimplemented(format!(
-        "the D51 contract stub answers ResolveTags only (exact match or propose); {rpc} is \
-         tested against tag-db itself"
+        "the D51 contract stub answers ResolveTags and BatchGetTags only; {rpc} is tested \
+         against tag-db itself"
     ))
 }
 
@@ -89,6 +96,38 @@ impl MemoryTagDb {
             .collect();
         Ok(db::ResolveTagsResponse { tags })
     }
+
+    /// Read rows by id: known ids as rows, in request order and once each;
+    /// unknown ids listed, not refused. The ids are already checked: the real
+    /// `Tag` in front refuses no id, more than 500, or a non-URN id with
+    /// `INVALID_ARGUMENT` before it forwards, as in production.
+    fn batch_get(&self, req: db::BatchGetTagsRequest) -> Result<db::BatchGetTagsResponse, Status> {
+        let rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        let mut answer = db::BatchGetTagsResponse::default();
+        let mut done: Vec<&String> = Vec::new();
+        for id in &req.ids {
+            if done.contains(&id) {
+                continue;
+            }
+            done.push(id);
+            match rows.iter().find(|(_, row)| &row.id == id) {
+                Some((name, row)) => answer.tags.push(db::Tag {
+                    meta: Some(Meta {
+                        id: row.id.clone(),
+                        version: 1,
+                        ..Default::default()
+                    }),
+                    name: name.clone(),
+                    status: row.status as i32,
+                    is_prefix: name.ends_with('-'),
+                    is_reserved: seed::id_of(name).is_some(),
+                    ..Default::default()
+                }),
+                None => answer.unknown_ids.push(id.clone()),
+            }
+        }
+        Ok(answer)
+    }
 }
 
 #[tonic::async_trait]
@@ -104,9 +143,9 @@ impl TagDbService for MemoryTagDb {
     // observe-coverage: exempt — test double inside a writer's test process, never deployed (D67 records production calls).
     async fn batch_get_tags(
         &self,
-        _: Request<db::BatchGetTagsRequest>,
+        request: Request<db::BatchGetTagsRequest>,
     ) -> Result<Response<db::BatchGetTagsResponse>, Status> {
-        Err(outside_the_stub("BatchGetTags"))
+        self.batch_get(request.into_inner()).map(Response::new)
     }
 
     // observe-coverage: exempt — test double inside a writer's test process, never deployed (D67 records production calls).

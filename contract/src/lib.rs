@@ -42,7 +42,7 @@ mod stub;
 pub use check::{
     assert_unknown_tag_proposed, check_unknown_tag_proposed, unknown_tag, Failure, Resolved, Target,
 };
-pub use stub::{Call, StartError, Stub};
+pub use stub::{Call, Exchange, Logged, Rpc, StartError, Stub, Times};
 /// The generated `yadgar.tag.v1` and `yadgar.tagapi.v1` types this crate
 /// speaks, for a test that wants a client of the stub without its own.
 pub use yadgar_tag::pb;

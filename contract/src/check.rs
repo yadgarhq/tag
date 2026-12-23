@@ -19,7 +19,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use yadgar_tag::pb::yadgar::tag::v1 as db;
 
-use crate::stub::{Call, StartError, Stub};
+use yadgar_tag::pb::yadgar::tagapi::v1 as api;
+
+use crate::stub::{Exchange, StartError, Stub};
+
+/// One logged `ResolveTags` call.
+type Resolve = Exchange<api::ResolveTagsRequest, api::ResolveTagsResponse>;
 
 /// What the module's write function receives.
 #[derive(Debug, Clone)]
@@ -73,13 +78,26 @@ pub enum Failure {
         error: String,
     },
     #[error(
-        "D51: the {module} write never called TagService.ResolveTags with the unknown tag \
-         {tag:?}; ResolveTags received {calls} call(s), none carrying it"
+        "D51: the {module} write never called TagService.ResolveTags as a writing call \
+         (reject_unknown = false) with the unknown tag {tag:?}; ResolveTags received {calls} \
+         call(s), none of them a writing call carrying it"
     )]
     NoResolveTags {
         module: String,
         tag: String,
         calls: usize,
+    },
+    #[error(
+        "D51: TagService.ResolveTags refused the {module} write's call carrying the unknown tag \
+         {tag:?} (reject_unknown = {reject_unknown}, key {key:?}) with {code:?}: {message}"
+    )]
+    Refused {
+        module: String,
+        tag: String,
+        reject_unknown: bool,
+        key: String,
+        code: tonic::Code,
+        message: String,
     },
     #[error(
         "ADR-1643: the {module} write called ResolveTags with the key {key:?}, which lacks the \
@@ -122,7 +140,7 @@ pub fn unknown_tag() -> String {
 
 /// The ids a call answered, distinct, in first-occurrence order (what a
 /// writer stores, ADR-1796), and the id of `tag` among them.
-fn answered_ids(call: &Call, tag: &str) -> (Vec<String>, Option<String>) {
+fn answered_ids(call: &Resolve, tag: &str) -> (Vec<String>, Option<String>) {
     let tags = call
         .answer
         .as_ref()
@@ -139,6 +157,39 @@ fn answered_ids(call: &Call, tag: &str) -> (Vec<String>, Option<String>) {
         .find(|t| t.submitted == tag)
         .map(|t| t.id.clone());
     (ids, id)
+}
+
+/// The call the contract judges: the last writing call (`reject_unknown =
+/// false`) that carried `tag` and was answered. Without one, a call that
+/// carried the tag and was refused is reported with its refusal (ADR-1804),
+/// and otherwise the write never resolved the tag.
+fn writing_call<'a>(calls: &'a [Resolve], module: &str, tag: &str) -> Result<&'a Resolve, Failure> {
+    let carrying = || {
+        calls
+            .iter()
+            .rev()
+            .filter(|c| c.request.tags.iter().any(|t| t == tag))
+    };
+    if let Some(call) = carrying().find(|c| c.answer.is_ok() && !c.request.reject_unknown) {
+        return Ok(call);
+    }
+    if let Some((call, (code, message))) =
+        carrying().find_map(|c| c.answer.as_ref().err().map(|e| (c, e)))
+    {
+        return Err(Failure::Refused {
+            module: module.to_string(),
+            tag: tag.to_string(),
+            reject_unknown: call.request.reject_unknown,
+            key: call.key().to_string(),
+            code: *code,
+            message: message.clone(),
+        });
+    }
+    Err(Failure::NoResolveTags {
+        module: module.to_string(),
+        tag: tag.to_string(),
+        calls: calls.len(),
+    })
 }
 
 /// The D51 contract check, returning the failure rather than panicking.
@@ -169,23 +220,22 @@ where
         endpoint: stub.endpoint(),
         tag: tag.clone(),
     };
-    let written = write(target).await.map_err(|e| Failure::Write {
-        module: module.to_string(),
-        tag: tag.clone(),
-        error: e.to_string(),
-    })?;
-    let (record, returned) = written;
-
-    let calls = stub.calls();
-    let call = calls
-        .iter()
-        .rev()
-        .find(|c| c.answer.is_ok() && c.request.tags.contains(&tag))
-        .ok_or_else(|| Failure::NoResolveTags {
-            module: module.to_string(),
-            tag: tag.clone(),
-            calls: calls.len(),
-        })?;
+    let written = write(target).await;
+    let calls = stub.resolve_calls();
+    let judged = writing_call(&calls, module, &tag);
+    let (record, returned) = match written {
+        Ok(written) => written,
+        // A write that failed because tag refused its call shows the refusal.
+        Err(_) if matches!(judged, Err(Failure::Refused { .. })) => return judged.map(|_| ()),
+        Err(e) => {
+            return Err(Failure::Write {
+                module: module.to_string(),
+                tag,
+                error: e.to_string(),
+            })
+        }
+    };
+    let call = judged?;
     let key = call.key();
     let prefix = format!("{module}:");
     if !key.starts_with(&prefix) || key.len() == prefix.len() {

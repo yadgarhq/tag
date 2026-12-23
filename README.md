@@ -216,8 +216,12 @@ yadgar-tag-contract = { git = "https://github.com/yadgarhq/tag.git", tag = "v<re
 
 It holds two things:
 
-- `Stub`, an in-process `TagService` on loopback. It runs this crate's real `Tag` handler, normalisation included, over a small in-memory `tag-db` that does exact match or propose. It records each `ResolveTags` call. The reserved seed answers with tag-db's own UUIDv5 ids (`seed::RESERVED`), and each new PROPOSED name gets a fresh `yadgar:tag:<uuidv7>`.
-- `assert_unknown_tag_proposed(module, write, read_back)`, and `check_unknown_tag_proposed`, which returns the failure instead of panicking. The helper gives `write` the stub's endpoint and a fresh unknown tag. Then it asserts four things: `ResolveTags` received that tag, the key starts with `<module>:` (ADR-1643), the write's response carries the tag as PROPOSED with the id the stub answered, and `read_back` returns exactly the answered ids and no submitted string (ADR-1796).
+- `Stub`, an in-process `TagService` on loopback. It runs this crate's real `Tag` handler, normalisation included, over a small in-memory `tag-db`. The reserved seed answers with tag-db's own UUIDv5 ids (`seed::RESERVED`), and each new PROPOSED name gets a fresh `yadgar:tag:<uuidv7>`.
+  - `ResolveTags` does exact match or propose.
+  - `BatchGetTags` answers the rows the stub holds (name, status, `is_prefix`, `is_reserved`), in request order and once per id. An id that no row has is listed in `unknown_ids`, not refused. The other RPCs answer `UNIMPLEMENTED`.
+  - `calls()` logs every RPC, with its request and its answer, in arrival order. `resolve_calls()` and `batch_get_calls()` filter the log.
+  - `fail(rpc, code, message, Times::Next | Times::Always)` makes an RPC answer a chosen status, and `heal(rpc)` removes the fault. A faulted call reaches neither `Tag` nor the store, and the log records it with that status (ADR-1804).
+- `assert_unknown_tag_proposed(module, write, read_back)`, and `check_unknown_tag_proposed`, which returns the failure instead of panicking. The helper gives `write` the stub's endpoint and a fresh unknown tag. Then it asserts four things: a writing `ResolveTags` call (`reject_unknown = false`) received that tag, the key starts with `<module>:` (ADR-1643), the write's response carries the tag as PROPOSED with the id the stub answered, and `read_back` returns exactly the answered ids and no submitted string (ADR-1796). When `tag` refused the call that carried the tag, the failure shows the refusal's code and message.
 
 The boundary is the wire, not Rust types. A module dials `Stub::endpoint()` with its own generated client. `Resolved::from_message` reads its own generated `ResolvedTag` through the wire encoding.
 
