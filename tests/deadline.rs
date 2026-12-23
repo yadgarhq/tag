@@ -1,0 +1,104 @@
+//! The caller's deadline bounds the `tag-db` hop (ADR-1019; plans/the-tag-module.md
+//! S6).
+//!
+//! S6: given an incoming `ResolveTags` with `grpc-timeout` 2 seconds and a
+//! `tag-db` that never answers, when `tag` calls `tag-db`, then that call
+//! carries a `grpc-timeout` of at most 2 seconds (derived with `Deadline::of`),
+//! and the caller gets `DEADLINE_EXCEEDED` within 3 seconds.
+//!
+//! The caller reaches `tag` over a real loopback connection, so the
+//! `grpc-timeout` header is set by tonic's client and read by `tag`'s handler,
+//! exactly as in production. The ceiling is the chart's 14 s, well above 2 s,
+//! so a bound of at most 2 s proves the caller's deadline was used, not the
+//! ceiling.
+
+mod support;
+
+use std::time::{Duration, Instant};
+
+use support::fake_db::{wire, Script};
+use tonic::{Code, Request};
+use yadgar_tag::pb::yadgar::common::v1 as common;
+use yadgar_tag::pb::yadgar::tagapi::v1 as api;
+use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_client::TagServiceClient;
+use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagServiceServer;
+
+/// Serve `tag`, wired to a `tag-db` that never answers, and dial it.
+async fn tag_over_a_silent_store() -> (
+    TagServiceClient<tonic::transport::Channel>,
+    std::sync::Arc<std::sync::Mutex<support::fake_db::Seen>>,
+) {
+    let (tag, seen) = wire(Script {
+        hang: true,
+        ..Default::default()
+    })
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port");
+    let addr = listener.local_addr().expect("the bound address");
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(TagServiceServer::new(tag))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+            .await;
+    });
+    let client = TagServiceClient::connect(format!("http://{addr}"))
+        .await
+        .expect("tag accepted the connection");
+    (client, seen)
+}
+
+#[tokio::test]
+async fn the_caller_s_deadline_bounds_the_tag_db_call() {
+    let (mut client, seen) = tag_over_a_silent_store().await;
+
+    let mut request = Request::new(api::ResolveTagsRequest {
+        idempotency: Some(common::Idempotency {
+            key: "memory:k1".into(),
+        }),
+        scope: None,
+        tags: vec!["decision".into()],
+        reject_unknown: false,
+    });
+    request.set_timeout(Duration::from_secs(2));
+
+    let started = Instant::now();
+    let refused = tokio::time::timeout(Duration::from_secs(10), client.resolve_tags(request))
+        .await
+        .expect("the call must end; the test's own bound is 10 s")
+        .expect_err("tag-db never answers");
+    let took = started.elapsed();
+
+    assert_eq!(refused.code(), Code::DeadlineExceeded, "{refused:?}");
+    assert!(
+        took < Duration::from_secs(3),
+        "the caller must get its answer within 3 s, took {took:?}"
+    );
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.timeouts.len(), 1, "tag-db is called once");
+    let inner = seen.timeouts[0].expect("the tag-db call carries a grpc-timeout");
+    assert!(
+        inner <= Duration::from_secs(2),
+        "the tag-db call's grpc-timeout must be at most 2 s, was {inner:?}"
+    );
+}
+
+/// With no deadline from the caller, the tag-db call still carries one: the
+/// ceiling (`tagDb.requestTimeoutSeconds`, 14 s here).
+#[tokio::test]
+async fn without_a_caller_deadline_the_ceiling_bounds_the_call() {
+    let (tag, seen) = wire(Script::default()).await;
+    use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagService;
+
+    tag.list_tags(Request::new(api::ListTagsRequest::default()))
+        .await
+        .expect("listed");
+
+    let inner = seen.lock().unwrap().timeouts[0].expect("a grpc-timeout");
+    assert!(
+        inner <= Duration::from_secs(14) && inner > Duration::from_secs(13),
+        "the ceiling must bound the call, was {inner:?}"
+    );
+}
