@@ -205,6 +205,28 @@ to be two builder calls in `main.rs`, and no test here spawned the binary then: 
 could be deleted and every test still passed. `main.rs` calls `watch_set` now and
 `tests/assembly.rs` calls the same function, so that edit turns a test red.
 
+## The D51 contract helper: `yadgar-tag-contract`
+
+D51 says a module that tags a record calls `tag` on its write path, and that a module without the contract test does not ship. `contract/` is the shared half of that test: the package `yadgar-tag-contract`, a second member of this repository's workspace (tag S7). A tagging module takes it as a dev-dependency, pinned at a release tag of this repository (ADR-0526):
+
+```toml
+[dev-dependencies]
+yadgar-tag-contract = { git = "https://github.com/yadgarhq/tag.git", tag = "v<release>" }
+```
+
+It holds two things:
+
+- `Stub`, an in-process `TagService` on loopback. It runs this crate's real `Tag` handler, normalisation included, over a small in-memory `tag-db`. The reserved seed answers with tag-db's own UUIDv5 ids (`seed::RESERVED`), and each new PROPOSED name gets a fresh `yadgar:tag:<uuidv7>`.
+  - `ResolveTags` does exact match or propose.
+  - `BatchGetTags` answers the rows the stub holds (name, status, `is_prefix`, `is_reserved`), in request order and once per id. An id that no row has is listed in `unknown_ids`, not refused. The other RPCs answer `UNIMPLEMENTED`.
+  - `calls()` logs every RPC, with its request and its answer, in arrival order. `resolve_calls()` and `batch_get_calls()` filter the log.
+  - `fail(rpc, code, message, Times::Next | Times::Always)` makes an RPC answer a chosen status, and `heal(rpc)` removes the fault. A faulted call reaches neither `Tag` nor the store, and the log records it with that status (ADR-1804).
+- `assert_unknown_tag_proposed(module, write, read_back)`, and `check_unknown_tag_proposed`, which returns the failure instead of panicking. The helper gives `write` the stub's endpoint and a fresh unknown tag. Then it asserts four things: a writing `ResolveTags` call (`reject_unknown = false`) received that tag, the key starts with `<module>:` (ADR-1643), the write's response carries the tag as PROPOSED with the id the stub answered, and `read_back` returns exactly the answered ids and no submitted string (ADR-1796). When `tag` refused the call that carried the tag, the failure shows the refusal's code and message.
+
+The boundary is the wire, not Rust types. A module dials `Stub::endpoint()` with its own generated client. `Resolved::from_message` reads its own generated `ResolvedTag` through the wire encoding.
+
+`Cargo.toml` lists both packages in `default-members`, so a plain `cargo test` or `cargo clippy` at the root covers `contract/` as well.
+
 ## Installing
 
 Install tag from the published OCI chart: `helm install tag oci://ghcr.io/yadgarhq/charts/tag --version <version>`. The release pins that chart to the image digest.
