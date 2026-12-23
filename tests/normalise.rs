@@ -108,3 +108,26 @@ fn nfc_runs_before_the_charset_check() {
         Err(Refusal::Charset(_))
     ));
 }
+
+/// A refusal echoes at most 64 characters of the spelling, then `…`, so a
+/// huge tag cannot produce an oversized `grpc-message`.
+#[test]
+fn a_refusal_caps_the_spelling_it_echoes() {
+    let huge = format!("{} b", "a".repeat(100 * 1024));
+    for refusal in [
+        normalise(&huge).unwrap_err(),
+        normalise(&"a".repeat(100 * 1024)).unwrap_err(),
+        normalise(&format!("{}  ", " ".repeat(100 * 1024))).unwrap_err(),
+    ] {
+        let message = refusal.to_string();
+        assert!(message.len() < 512, "{} bytes: {message}", message.len());
+    }
+    let message = normalise(&huge).unwrap_err().to_string();
+    assert!(
+        message.contains(&format!("{}…", "a".repeat(64))),
+        "{message}"
+    );
+    // A short spelling is echoed whole, with no ellipsis.
+    let short = normalise("a b").unwrap_err().to_string();
+    assert!(short.contains("\"a b\"") && !short.contains('…'), "{short}");
+}

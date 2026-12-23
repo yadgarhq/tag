@@ -25,7 +25,8 @@ pub const MAX_TAGS: usize = 32; // ADR-0569-EXCEPTION(CB): contract bound, not a
 pub const MAX_LEN: usize = 64; // ADR-0569-EXCEPTION(CB): contract bound, not a knob — ADR-1624 states it.
 
 /// Why a request's names were refused. Each refusal is `INVALID_ARGUMENT` at
-/// the RPC boundary, and each names the entry as the caller submitted it.
+/// the RPC boundary, and each names the entry as the caller submitted it, cut
+/// at [`ECHOED`] characters.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     #[error("at most {MAX_TAGS} tags may be sent in one request, counted before duplicates collapse, not {0}")]
@@ -47,6 +48,19 @@ pub struct Entry {
     pub submitted: String,
 }
 
+/// The most characters of a spelling a refusal echoes. A longer spelling is cut
+/// and ends in `…`, so a huge tag cannot produce an oversized `grpc-message`.
+pub const ECHOED: usize = MAX_LEN; // ADR-0569-EXCEPTION(CB): message bound, not a knob.
+
+/// The spelling as a refusal shows it: whole when short, else cut at
+/// [`ECHOED`] characters and marked with `…`.
+fn shown(submitted: &str) -> String {
+    match submitted.char_indices().nth(ECHOED) {
+        None => submitted.to_string(),
+        Some((cut, _)) => format!("{}…", &submitted[..cut]),
+    }
+}
+
 /// Normalise one submitted spelling into a name, or refuse it.
 pub fn normalise(submitted: &str) -> Result<String, Refusal> {
     let composed: String = submitted.nfc().collect();
@@ -54,16 +68,16 @@ pub fn normalise(submitted: &str) -> Result<String, Refusal> {
     // property, so a no-break space or a tab goes as well as an ASCII space.
     let name = composed.trim().to_lowercase();
     if name.is_empty() {
-        return Err(Refusal::Empty(submitted.to_string()));
+        return Err(Refusal::Empty(shown(submitted)));
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | ':' | '-'))
     {
-        return Err(Refusal::Charset(submitted.to_string()));
+        return Err(Refusal::Charset(shown(submitted)));
     }
     if name.chars().count() > MAX_LEN {
-        return Err(Refusal::TooLong(submitted.to_string()));
+        return Err(Refusal::TooLong(shown(submitted)));
     }
     Ok(name)
 }

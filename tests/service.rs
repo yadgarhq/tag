@@ -785,3 +785,23 @@ async fn a_read_refusal_passes_through_unchanged() {
     assert_eq!(refused.code(), Code::ResourceExhausted);
     assert_eq!(refused.message(), "the expansion holds more than 256 ids");
 }
+
+/// A 100 KB tag is refused `INVALID_ARGUMENT` with a short message.
+#[tokio::test]
+async fn a_huge_tag_is_refused_with_a_short_message() {
+    let (tag, seen) = wire(Script::default()).await;
+    let huge = format!("{} b", "a".repeat(100 * 1024));
+
+    let refused = tag
+        .resolve_tags(resolve(&[&huge], "k1"))
+        .await
+        .expect_err("refused");
+
+    assert_eq!(refused.code(), Code::InvalidArgument);
+    assert!(
+        refused.message().len() < 512,
+        "{} bytes",
+        refused.message().len()
+    );
+    assert_eq!(seen.lock().unwrap().calls(), 0);
+}
