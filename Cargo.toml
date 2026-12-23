@@ -1,3 +1,19 @@
+# THE D51 CONTRACT HELPER IS A SECOND PACKAGE OF THIS REPOSITORY (tag S7).
+# plans/the-tag-module.md: "`tag` publishes a library target,
+# `yadgar-tag-contract`, pinned by tag like every in-org crate (ADR-0526)". A
+# package has one library target, and this one is `yadgar-tag`, so the helper is
+# its own package in `contract/`. A writer names it as a git dev-dependency at a
+# tag of this repository; cargo finds the package by name in the checkout.
+#
+# `default-members` LISTS BOTH, and that is load-bearing. In a workspace whose
+# root is a package, a plain `cargo test` or `cargo clippy` acts on the root
+# package alone. The shared CI runs exactly those commands, with no
+# `--workspace`, so without this line it would stay green and never build or run
+# `contract/tests/contract_helper.rs`.
+[workspace]
+members = [".", "contract"]
+default-members = [".", "contract"]
+
 [package]
 name = "yadgar-tag"
 version = "0.1.0"

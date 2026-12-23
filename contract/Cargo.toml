@@ -1,0 +1,44 @@
+[package]
+name = "yadgar-tag-contract"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+description = "The D51 contract-test helper: a stub TagService and assert_unknown_tag_proposed, for every tagging module's tests."
+# A test helper that writers take as a git dev-dependency (ADR-0526), never a
+# crates.io crate.
+publish = false
+
+[dependencies]
+# The REAL logic tier: its normalisation and its ResolveTags handler run inside
+# the stub, so a writer's test exercises the code tag runs in production
+# (plans/the-tag-module.md, "The D51 contract test"). A path dependency: a writer
+# that pins this package at a tag of yadgarhq/tag gets `yadgar-tag` from the same
+# checkout, so the two can never come from different revisions.
+yadgar-tag = { path = ".." }
+tonic = { version = "0.14", default-features = false, features = [
+  "codegen",
+  "router",
+  "server",
+  "transport",
+  "channel",
+] }
+prost = "0.14"
+thiserror = "2"
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+# Bind first, then serve the bound listener (the pattern of tests/support/fake_db.rs).
+tokio-stream = { version = "0.1", features = ["net"] }
+# `v7`: the stub mints `yadgar:tag:<uuidv7>` for each new PROPOSED name, as
+# tag-db does. `v5` is a dev-dependency feature only (the seed test).
+uuid = { version = "1", features = ["v7"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# The seed test recomputes each reserved id as UUIDv5 over the tag namespace.
+uuid = { version = "1", features = ["v5", "v7"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
