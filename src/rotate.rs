@@ -133,11 +133,14 @@ pub fn watch_set(
 /// reaches it only through this restart (`plans/the-cache-library.md`,
 /// "TLS and the client leaf"). A disabled cache read none, and adds none.
 ///
-/// No `ADR-0523-LIBRARY-WATCHED` marker: the shared `boot-reads-watched` gate
-/// knows only `yadgar-lifecycle`'s material, and `yadgar-cache` has no
-/// `impl Material` (it returns paths). `tests/assembly.rs`
-/// (`the_cache_hop_files_join_the_watch_set_only_when_the_cache_is_on`) holds
-/// this set instead.
+/// The `ADR-0523-LIBRARY-WATCHED` marker below declares `yadgar-cache`'s reads
+/// to the shared `boot-reads-watched` gate. `yadgar-cache` has no
+/// `impl Material`: it returns paths, and the gate's PATHS kind accepts the
+/// marker only while this function folds `watched_files()` into the watch set
+/// with `.also(`. `tests/assembly.rs`
+/// (`the_cache_hop_files_join_the_watch_set_only_when_the_cache_is_on`) also
+/// holds this set.
+// ADR-0523-LIBRARY-WATCHED: yadgar_cache::ValkeyConfig
 pub fn with_cache(inputs: Inputs, cache: &crate::cache::Config) -> Inputs {
     cache
         .watched_files()
