@@ -2369,7 +2369,7 @@ checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 [[package]]
 name = "yadgar-cache"
 version = "0.0.0"
-source = "git+https://github.com/yadgarhq/cache.git?tag=v0.1.0#39fa2aed6a4fadb12ada6f4aa568eddb113d6f7c"
+source = "git+https://github.com/yadgarhq/cache.git?tag=v0.1.1#e28dd4af07d00d0784465d48db7814a395b01fdc"
 dependencies = [
  "getrandom 0.3.4",
  "metrics",
@@ -2385,7 +2385,7 @@ dependencies = [
 [[package]]
 name = "yadgar-dial"
 version = "0.1.0"
-source = "git+https://github.com/yadgarhq/dial.git?tag=v0.3.0#4828e6988a786cc0fae3bbafefe6e3be1c544315"
+source = "git+https://github.com/yadgarhq/dial.git?tag=v0.3.1#a1e875678b3889e438cce394d0a0d03f737cb284"
 dependencies = [
  "metrics",
  "rustls",
@@ -2399,7 +2399,7 @@ dependencies = [
 [[package]]
 name = "yadgar-lifecycle"
 version = "0.1.0"
-source = "git+https://github.com/yadgarhq/lifecycle.git?tag=v0.5.0#161593f62ede7c78ea53456c1e324e6f990e9632"
+source = "git+https://github.com/yadgarhq/lifecycle.git?tag=v0.5.2#56d5186855c4b23b5b65c42a267b2c9ef5c7f02b"
 dependencies = [
  "metrics",
  "rustls",
