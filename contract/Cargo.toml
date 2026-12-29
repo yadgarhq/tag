@@ -2,7 +2,7 @@
 name = "yadgar-tag-contract"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.100.1"
+rust-version = "1.101.0"
 license = "Apache-2.0"
 description = "The D51 contract-test helper: a stub TagService and assert_unknown_tag_proposed, for every tagging module's tests."
 # A test helper that writers take as a git dev-dependency (ADR-0526), never a
