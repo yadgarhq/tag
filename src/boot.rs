@@ -98,6 +98,8 @@ pub async fn serve_until_drained(
         format!("the SIGTERM and SIGINT handlers could not be installed: {e}. Refusing to start: a server that cannot hear SIGTERM cannot drain, and Kubernetes ends every pod with one")
     })?;
 
+    let listener = bind(addr).await?;
+
     tracing::info!(
         %addr,
         tls = tls.is_some(),
@@ -120,9 +122,12 @@ pub async fn serve_until_drained(
             .add_service(TagServiceServer::new(
                 Tag::new(channel, ceiling).with_cache(read_cache),
             ))
-            .serve_with_shutdown(addr, async {
-                let _ = stop_requested.await;
-            }),
+            .serve_with_incoming_shutdown(
+                tokio_stream::wrappers::TcpListenerStream::new(listener),
+                async {
+                    let _ = stop_requested.await;
+                },
+            ),
     );
     let stop = async {
         tokio::select! {
@@ -131,7 +136,7 @@ pub async fn serve_until_drained(
         }
     };
     match drain_within(serving, ask_to_stop, stop, DRAIN_BUDGET).await {
-        // NAMED, not a bare `?` (ledger 1333). `serve_with_shutdown`'s error
+        // NAMED, not a bare `?` (ledger 1333). `serve_with_incoming_shutdown`'s error
         // is `tonic::transport::Error`, whose entire `Display` is the two
         // words "transport error" — the bind collision or listener failure
         // underneath it sits one `source()` hop down, reachable only by the
@@ -153,4 +158,19 @@ pub async fn serve_until_drained(
     }
 
     Ok(())
+}
+
+/// BOUND BEFORE THE LINE IS LOGGED, so "tag listening" is true when a reader
+/// sees it: a client (or a test) that connects the moment it reads the line
+/// must not be refused (yaadgaar #1389, the race write#14 fixed). The server
+/// task only ACCEPTS on this listener. A bind failure (the address held by
+/// another process) is named here, with the wording the server's own error used
+/// to carry.
+async fn bind(addr: SocketAddr) -> Result<tokio::net::TcpListener, String> {
+    tokio::net::TcpListener::bind(addr).await.map_err(|e| {
+        format!(
+            "the gRPC server on LISTEN={addr} stopped with an error: {}",
+            crate::refusal(&e)
+        )
+    })
 }
