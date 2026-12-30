@@ -38,6 +38,7 @@ mod fault;
 mod log;
 mod recording;
 
+pub use crate::store::AliasError;
 pub use fault::Times;
 pub use log::{Call, Exchange, Logged, Rpc};
 
@@ -58,6 +59,7 @@ pub struct Stub {
     addr: SocketAddr,
     seen: Seen,
     faults: Arc<Faults>,
+    db: MemoryTagDb,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -82,9 +84,11 @@ impl Stub {
     /// Needs a tokio runtime (every async test has one).
     pub async fn start() -> Result<Self, StartError> {
         let (db_listener, db_addr) = loopback().await?;
+        let store = MemoryTagDb::seeded();
+        let served = store.clone();
         let db = tokio::spawn(async move {
             let _ = Server::builder()
-                .add_service(TagDbServiceServer::new(MemoryTagDb::seeded()))
+                .add_service(TagDbServiceServer::new(served))
                 .serve_with_incoming(TcpListenerStream::new(db_listener))
                 .await;
         });
@@ -109,6 +113,7 @@ impl Stub {
             addr,
             seen,
             faults,
+            db: store,
             tasks: [db, api],
         })
     }
@@ -154,6 +159,16 @@ impl Stub {
     /// neither `Tag` nor the store, and it is logged with this status.
     pub fn fail(&self, rpc: Rpc, code: Code, message: impl Into<String>, times: Times) {
         self.faults.set(rpc, code, message.into(), times);
+    }
+
+    /// Seed an ALIAS row: `alias` resolves to the CANONICAL tag `canonical` (a
+    /// reserved name; the stub holds no other CANONICAL row). Answers the alias
+    /// row's fresh `yadgar:tag:<uuidv7>` id. `ResolveTags` of `alias` then
+    /// answers the target's id with `substituted`; `BatchGetTags` of the alias
+    /// id answers the ALIAS row with `canonical_urn` and the target row.
+    /// Refused as tag-db would refuse it (see [`AliasError`]).
+    pub fn alias(&self, alias: &str, canonical: &str) -> Result<String, AliasError> {
+        self.db.alias(alias, canonical)
     }
 
     /// Remove the fault set for `rpc`.
