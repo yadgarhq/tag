@@ -11,7 +11,9 @@
 //! names for the ids its writes stored: each known id answers its row (name,
 //! status, `is_prefix`, `is_reserved`), in request order and once per id, and
 //! an id no row has is listed in `unknown_ids`, not refused (`tag.proto`). The
-//! stub has no ALIAS row, so no alias target is ever appended.
+//! stub holds an ALIAS row only when a test seeds one with `alias`; then the
+//! alias answers its `canonical_urn` and its target row is appended once if it
+//! was not requested (`tagapi.proto`: one hop).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -31,11 +33,53 @@ fn outside_the_stub(rpc: &str) -> Status {
     ))
 }
 
+/// Why the stub refused to seed an alias.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum AliasError {
+    #[error("unknown target {0:?}")]
+    UnknownTarget(String),
+    #[error("target {0:?} is not CANONICAL")]
+    TargetNotCanonical(String),
+    #[error("the name {0:?} is held by a row already")]
+    NameTaken(String),
+    #[error("the name {0:?} is not in normalised form")]
+    NotNormalised(String),
+}
+
 /// One row of the vocabulary: its id and status.
 #[derive(Clone)]
 struct Row {
     id: String,
     status: db::TagStatus,
+    /// The id of the CANONICAL row an ALIAS row points at; `None` otherwise.
+    canonical_urn: Option<String>,
+}
+
+impl Row {
+    fn new(id: String, status: db::TagStatus) -> Self {
+        Self {
+            id,
+            status,
+            canonical_urn: None,
+        }
+    }
+
+    /// The `Tag` message of this row, as `BatchGetTags` answers it.
+    fn to_tag(&self, name: &str) -> db::Tag {
+        db::Tag {
+            meta: Some(Meta {
+                id: self.id.clone(),
+                version: 1,
+                ..Default::default()
+            }),
+            name: name.to_string(),
+            status: self.status as i32,
+            canonical_urn: self.canonical_urn.clone().unwrap_or_default(),
+            is_prefix: name.ends_with('-'),
+            is_reserved: seed::id_of(name).is_some(),
+            ..Default::default()
+        }
+    }
 }
 
 /// The vocabulary: the reserved seed as CANONICAL rows, then every name the
@@ -51,10 +95,7 @@ impl MemoryTagDb {
         let rows = seed::RESERVED
             .iter()
             .map(|(name, id)| {
-                let row = Row {
-                    id: (*id).to_string(),
-                    status: db::TagStatus::Canonical,
-                };
+                let row = Row::new((*id).to_string(), db::TagStatus::Canonical);
                 ((*name).to_string(), row)
             })
             .collect();
@@ -81,15 +122,26 @@ impl MemoryTagDb {
             .tags
             .iter()
             .map(|name| {
-                let row = rows.entry(name.clone()).or_insert_with(|| Row {
-                    id: format!("yadgar:tag:{}", uuid::Uuid::now_v7()),
-                    status: db::TagStatus::Proposed,
+                let row = rows.entry(name.clone()).or_insert_with(|| {
+                    Row::new(
+                        format!("yadgar:tag:{}", uuid::Uuid::now_v7()),
+                        db::TagStatus::Proposed,
+                    )
                 });
+                // An alias is followed to its target, as tag-db does.
+                let target = row.canonical_urn.clone();
+                let (canonical, row) = match target {
+                    Some(urn) => match rows.iter().find(|(_, r)| r.id == urn) {
+                        Some((n, r)) => (n.clone(), r),
+                        None => unreachable!("alias() only points at a row that exists"),
+                    },
+                    None => (name.clone(), &rows[name]),
+                };
                 db::ResolvedTag {
                     submitted: name.clone(),
-                    canonical: name.clone(),
+                    substituted: canonical != *name,
+                    canonical,
                     status: row.status as i32,
-                    substituted: false,
                     id: row.id.clone(),
                 }
             })
@@ -111,22 +163,55 @@ impl MemoryTagDb {
             }
             done.push(id);
             match rows.iter().find(|(_, row)| &row.id == id) {
-                Some((name, row)) => answer.tags.push(db::Tag {
-                    meta: Some(Meta {
-                        id: row.id.clone(),
-                        version: 1,
-                        ..Default::default()
-                    }),
-                    name: name.clone(),
-                    status: row.status as i32,
-                    is_prefix: name.ends_with('-'),
-                    is_reserved: seed::id_of(name).is_some(),
-                    ..Default::default()
-                }),
+                Some((name, row)) => answer.tags.push(row.to_tag(name)),
                 None => answer.unknown_ids.push(id.clone()),
             }
         }
+        // Then the target of every ALIAS row among them that was not requested
+        // (tagapi: one hop, an alias never points at an alias), once each.
+        let targets: Vec<String> = answer
+            .tags
+            .iter()
+            .filter(|t| !t.canonical_urn.is_empty() && !req.ids.contains(&t.canonical_urn))
+            .map(|t| t.canonical_urn.clone())
+            .collect();
+        let mut appended: Vec<String> = Vec::new();
+        for urn in targets {
+            if appended.contains(&urn) {
+                continue;
+            }
+            if let Some((name, row)) = rows.iter().find(|(_, row)| row.id == urn) {
+                answer.tags.push(row.to_tag(name));
+            }
+            appended.push(urn);
+        }
         Ok(answer)
+    }
+}
+
+impl MemoryTagDb {
+    /// Seed an ALIAS row `alias` that resolves to the CANONICAL row `canonical`,
+    /// and answer the alias row's fresh id. tag-db's own rules: the target
+    /// exists and is CANONICAL (so never an alias), the name is free.
+    pub fn alias(&self, alias: &str, canonical: &str) -> Result<String, AliasError> {
+        if yadgar_tag::normalise::normalise(alias).as_deref() != Ok(alias) {
+            return Err(AliasError::NotNormalised(alias.to_string()));
+        }
+        let mut rows = self.rows.lock().unwrap_or_else(|e| e.into_inner());
+        if rows.contains_key(alias) {
+            return Err(AliasError::NameTaken(alias.to_string()));
+        }
+        let target = rows
+            .get(canonical)
+            .ok_or_else(|| AliasError::UnknownTarget(canonical.to_string()))?;
+        if target.status != db::TagStatus::Canonical {
+            return Err(AliasError::TargetNotCanonical(canonical.to_string()));
+        }
+        let id = format!("yadgar:tag:{}", uuid::Uuid::now_v7());
+        let mut row = Row::new(id.clone(), db::TagStatus::Alias);
+        row.canonical_urn = Some(target.id.clone());
+        rows.insert(alias.to_string(), row);
+        Ok(id)
     }
 }
 
