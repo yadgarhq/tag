@@ -175,7 +175,7 @@ fn probe_event() {
 /// hit, and with exactly one dispatcher alive it asks only the hitting thread's
 /// own default. A test thread with no capture that hits a callsite first caches
 /// "never" for the process, and a capture another test thread has live sees no
-/// line. The assertion in `a_call_cut_by_the_ceiling_is_unavailable` is
+/// line. The assertion in `a_call_cut_by_the_ceiling_is_deadline_exceeded` is
 /// negative, so that miss would pass it silently. Deterministic: the bare thread
 /// is joined before the capturing thread emits. It fails only when it runs with
 /// no other capture live; `--exact` runs it alone.
@@ -200,13 +200,13 @@ fn a_list(timeout: Option<Duration>) -> Request<api::ListTagsRequest> {
     request
 }
 
-/// A silent `tag-db` cut by tag's own ceiling is `UNAVAILABLE`, as a store that
-/// cannot be reached is: the caller still has time, and a retry may land on a
-/// replica that answers. Both shapes: no caller deadline, and a caller deadline
-/// above the ceiling. Neither logs "tag-db returned an error": tag-db returned
+/// A silent `tag-db` cut by tag's own ceiling is `DEADLINE_EXCEEDED`, as memory
+/// and wiki answer (ADR-1919 (1)): the service ran out of its own time, which
+/// is not the same cause as a store that cannot be reached. Both shapes: no
+/// caller deadline, and a caller deadline above the ceiling. Neither logs "tag-db returned an error": tag-db returned
 /// nothing.
 #[tokio::test]
-async fn a_call_cut_by_the_ceiling_is_unavailable() {
+async fn a_call_cut_by_the_ceiling_is_deadline_exceeded() {
     let (_guard, logs) = capturing();
     let ceiling = Duration::from_millis(300);
     let (tag, _) = wire_with_ceiling(
@@ -226,7 +226,7 @@ async fn a_call_cut_by_the_ceiling_is_unavailable() {
             .expect_err("tag-db never answers");
         assert_eq!(
             refused.code(),
-            Code::Unavailable,
+            Code::DeadlineExceeded,
             "{timeout:?}: {refused:?}"
         );
         assert!(
