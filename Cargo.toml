@@ -67,8 +67,8 @@ yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v
 # Client-side balancing, shared rather than copied. This began life as
 # src/balance.rs here; the gateway needed the identical logic and the invariant
 # is that anything every service needs is implemented once.
-yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.3.5" }
-yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.3.6", features = ["grpc"] }
+yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.3.7" }
+yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.3.7", features = ["grpc"] }
 # The D19 cache library (S10, ADR-1799, ADR-1800): the read cache in front of
 # tag-db, its keys, its epoch and its `yadgar_tag_cache_*` metrics. Pinned by a
 # published tag (ADR-0526). v0.0.4 was the first release carrying C3 (TLS on
