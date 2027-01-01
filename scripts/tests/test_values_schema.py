@@ -152,7 +152,7 @@ OPTIONAL_BOUNDED_INTEGER = {
 REQUIRED_BOUNDED_INTEGER = {
     "tagDb.requestTimeoutSeconds": (14, 59),
     "server.limits.maxConcurrentStreams": (1, 10000),
-    "server.limits.keepaliveIntervalSeconds": (1, 3600),
+    "server.limits.keepaliveIntervalSeconds": (2, 3600),
     "server.limits.keepaliveTimeoutSeconds": (1, 600),
     "server.limits.maxHeaderListBytes": (1024, 1048576),
     "server.limits.maxConnectionAgeSeconds": (1, 86400),
