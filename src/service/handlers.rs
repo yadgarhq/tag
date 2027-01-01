@@ -4,12 +4,11 @@
 
 use tonic::{Request, Response, Status};
 use yadgar_dial::Deadline;
+use yadgar_lifecycle::serve_tls::caller_common_name;
 use yadgar_telemetry::observe::Call;
 use yadgar_telemetry::pb::yadgar::telemetry::v1::Kind;
 
-use super::{
-    check_ids, keyless, observed, one, refused, restore_submitted, tel_scope, Tag, SERVICE,
-};
+use super::{check_ids, keyless, observed, refused, restore_submitted, tel_scope, Tag, SERVICE};
 use crate::cache::{self, Rpc};
 use crate::normalise;
 use crate::pb::yadgar::tag::v1 as db;
@@ -215,100 +214,31 @@ impl TagService for Tag {
         .await
     }
 
+    // THE CURATION CALLER (tagapi.proto, ADR-1809): the three curation
+    // handlers read the verified leaf's name BEFORE the request is consumed
+    // (the peer chain lives on its extensions) and hand it to the checked
+    // body in `curation.rs`.
     async fn promote_tag(
         &self,
         request: Request<api::PromoteTagRequest>,
     ) -> Result<Response<api::PromoteTagResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "PromoteTag",
-            Kind::Write,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(call, one, async move {
-            let sent = db::PromoteTagRequest {
-                idempotency: req.idempotency,
-                scope: req.scope,
-                id: req.id,
-                expect_version: req.expect_version,
-            };
-            // S10: `curate` bumps the epoch after the commit (or an unknown
-            // outcome), on a task the caller cannot cancel. A failed bump
-            // still answers OK; the TTL bounds the staleness.
-            let answer = self
-                .curate(deadline, "PromoteTag", sent, |mut db, r| async move {
-                    db.promote_tag(r).await
-                })
-                .await?;
-            Ok(api::PromoteTagResponse { meta: answer.meta })
-        })
-        .await
+        let caller = caller_common_name(&request);
+        self.promote_tag_as(caller.as_deref(), request).await
     }
 
     async fn alias_tag(
         &self,
         request: Request<api::AliasTagRequest>,
     ) -> Result<Response<api::AliasTagResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "AliasTag",
-            Kind::Write,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(call, one, async move {
-            let sent = db::AliasTagRequest {
-                idempotency: req.idempotency,
-                scope: req.scope,
-                id: req.id,
-                canonical_urn: req.canonical_urn,
-                expect_version: req.expect_version,
-            };
-            // S10: `curate` bumps the epoch after the commit (or an unknown
-            // outcome), on a task the caller cannot cancel. A failed bump
-            // still answers OK; the TTL bounds the staleness.
-            let answer = self
-                .curate(deadline, "AliasTag", sent, |mut db, r| async move {
-                    db.alias_tag(r).await
-                })
-                .await?;
-            Ok(api::AliasTagResponse { meta: answer.meta })
-        })
-        .await
+        let caller = caller_common_name(&request);
+        self.alias_tag_as(caller.as_deref(), request).await
     }
 
     async fn retire_tag(
         &self,
         request: Request<api::RetireTagRequest>,
     ) -> Result<Response<api::RetireTagResponse>, Status> {
-        let deadline = Deadline::of(&request);
-        let req = request.into_inner();
-        let call = Call::start(
-            SERVICE,
-            "RetireTag",
-            Kind::Write,
-            tel_scope(req.scope.as_ref()),
-        );
-        observed(call, one, async move {
-            let sent = db::RetireTagRequest {
-                idempotency: req.idempotency,
-                scope: req.scope,
-                id: req.id,
-                expect_version: req.expect_version,
-            };
-            // S10: `curate` bumps the epoch after the commit (or an unknown
-            // outcome), on a task the caller cannot cancel. A failed bump
-            // still answers OK; the TTL bounds the staleness.
-            let answer = self
-                .curate(deadline, "RetireTag", sent, |mut db, r| async move {
-                    db.retire_tag(r).await
-                })
-                .await?;
-            Ok(api::RetireTagResponse { meta: answer.meta })
-        })
-        .await
+        let caller = caller_common_name(&request);
+        self.retire_tag_as(caller.as_deref(), request).await
     }
 }

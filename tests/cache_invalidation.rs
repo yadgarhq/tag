@@ -17,7 +17,7 @@ use support::read_cache::{connected, namespace, unreachable, Vocab};
 use tonic::Request;
 use yadgar_tag::pb::yadgar::tagapi::v1 as api;
 use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagService;
-use yadgar_tag::service::Tag;
+use yadgar_tag::service::{Tag, GATEWAY_CALLER};
 
 /// Longer than the write bound (`TAG_CACHE_TIMEOUT_MS` 250 in the rig).
 const SETTLE: Duration = Duration::from_millis(600);
@@ -74,15 +74,48 @@ async fn an_alias_makes_the_next_expand_reach_tag_db_and_see_the_alias() {
     let ids = cache_expansion(&tag, &vocab, &names).await;
     assert_eq!(ids, vec![vocab.id(&decision)]);
 
-    tag.alias_tag(alias(&vocab.id(&decisions), &vocab.id(&decision)))
-        .await
-        .expect("the alias answers OK");
+    tag.alias_tag_as(
+        Some(GATEWAY_CALLER),
+        alias(&vocab.id(&decisions), &vocab.id(&decision)),
+    )
+    .await
+    .expect("the alias answers OK");
 
     let after = expanded(&tag, &names).await;
     assert_eq!(vocab.calls().expand, 2, "the next read reached tag-db");
     assert!(
         after.contains(&vocab.id(&decisions)),
         "the answer holds the alias: {after:?}"
+    );
+}
+
+/// THE CURATION CALLER (ADR-1809): a curation call from another module's
+/// leaf is refused before `tag-db` and bumps no epoch, so the cached
+/// expansion is still served.
+#[tokio::test]
+async fn a_refused_curation_caller_bumps_no_epoch() {
+    let vocab = Vocab::new();
+    let (tag, _) = vocab.tag(connected(&namespace(), 300).await).await;
+    let decision = vocab.name("decision");
+    let decisions = vocab.name("decisions");
+    let names = vec![decision.clone()];
+    cache_expansion(&tag, &vocab, &names).await;
+
+    let refused = tag
+        .alias_tag_as(
+            Some("memory-caller"),
+            alias(&vocab.id(&decisions), &vocab.id(&decision)),
+        )
+        .await
+        .expect_err("memory-caller may not curate");
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+
+    expanded(&tag, &names).await;
+    assert_eq!(vocab.calls().curation, 0, "the refusal reached no store");
+    assert_eq!(
+        vocab.calls().expand,
+        1,
+        "the epoch did not move, so the expansion is still cached"
     );
 }
 
@@ -103,12 +136,15 @@ async fn a_promote_or_retire_makes_the_next_batch_get_of_the_row_reach_tag_db() 
     tag.batch_get_tags(batch(&ids)).await.expect("hit");
     assert_eq!(vocab.calls().batch, 1, "the row is cached");
 
-    tag.promote_tag(Request::new(api::PromoteTagRequest {
-        idempotency: None,
-        scope: None,
-        id: ids[0].clone(),
-        expect_version: 1,
-    }))
+    tag.promote_tag_as(
+        Some(GATEWAY_CALLER),
+        Request::new(api::PromoteTagRequest {
+            idempotency: None,
+            scope: None,
+            id: ids[0].clone(),
+            expect_version: 1,
+        }),
+    )
     .await
     .expect("the promote answers OK");
     let promoted = status(
@@ -128,12 +164,15 @@ async fn a_promote_or_retire_makes_the_next_batch_get_of_the_row_reach_tag_db() 
     tag.batch_get_tags(batch(&ids)).await.expect("hit");
     assert_eq!(vocab.calls().batch, 2, "the promoted row is cached again");
 
-    tag.retire_tag(Request::new(api::RetireTagRequest {
-        idempotency: None,
-        scope: None,
-        id: ids[0].clone(),
-        expect_version: 2,
-    }))
+    tag.retire_tag_as(
+        Some(GATEWAY_CALLER),
+        Request::new(api::RetireTagRequest {
+            idempotency: None,
+            scope: None,
+            id: ids[0].clone(),
+            expect_version: 2,
+        }),
+    )
     .await
     .expect("the retire answers OK");
     let retired = status(
@@ -171,7 +210,10 @@ async fn an_alias_through_one_replica_reaches_the_other_replicas_next_read() {
     );
 
     replica_a
-        .alias_tag(alias(&vocab.id(&decisions), &vocab.id(&decision)))
+        .alias_tag_as(
+            Some(GATEWAY_CALLER),
+            alias(&vocab.id(&decisions), &vocab.id(&decision)),
+        )
         .await
         .expect("the alias answers OK");
 
@@ -227,7 +269,10 @@ async fn a_failed_bump_answers_ok_is_counted_and_the_ttl_bounds_the_stale_answer
     counter(snapshotter, "yadgar_tag_cache_epoch_bump_failures_total");
 
     writer
-        .alias_tag(alias(&vocab.id(&decisions), &vocab.id(&decision)))
+        .alias_tag_as(
+            Some(GATEWAY_CALLER),
+            alias(&vocab.id(&decisions), &vocab.id(&decision)),
+        )
         .await
         .expect("a failed bump still answers OK");
     assert_eq!(
@@ -264,7 +309,7 @@ async fn a_read_while_a_curation_write_is_uncommitted_does_not_survive_its_commi
     let writer = {
         let tag = tag.clone();
         let request = alias(&vocab.id(&decisions), &vocab.id(&decision));
-        tokio::spawn(async move { tag.alias_tag(request).await })
+        tokio::spawn(async move { tag.alias_tag_as(Some(GATEWAY_CALLER), request).await })
     };
     gate.arrived.notified().await;
 
@@ -308,9 +353,12 @@ async fn a_read_fetched_before_a_bump_is_not_served_after_it() {
     };
     gate.arrived.notified().await;
 
-    tag.alias_tag(alias(&vocab.id(&decisions), &vocab.id(&decision)))
-        .await
-        .expect("the alias answers OK");
+    tag.alias_tag_as(
+        Some(GATEWAY_CALLER),
+        alias(&vocab.id(&decisions), &vocab.id(&decision)),
+    )
+    .await
+    .expect("the alias answers OK");
 
     gate.release.notify_one();
     let old = reader.await.unwrap();
@@ -346,7 +394,7 @@ async fn a_curation_cut_by_the_callers_deadline_still_bumps() {
         .metadata_mut()
         .insert("grpc-timeout", "500m".parse().unwrap());
     let status = tag
-        .alias_tag(request)
+        .alias_tag_as(Some(GATEWAY_CALLER), request)
         .await
         .expect_err("the caller's deadline cuts the held alias");
     assert_eq!(status.code(), tonic::Code::DeadlineExceeded);

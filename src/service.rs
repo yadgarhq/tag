@@ -9,6 +9,9 @@
 //! `UNKNOWN_TAG:`) included (`tagapi.proto`, plans/the-tag-module.md S6). There
 //! is no admin decision in here: the gateway decides who is an administrator
 //! (D73, ADR-0492), and `tag` trusts its caller for the actor, as iam does.
+//! What `tag` does check is WHICH WORKLOAD calls the three curation RPCs: only
+//! the gateway's verified leaf, [`GATEWAY_CALLER`], else `PERMISSION_DENIED`
+//! before `tag-db` (tagapi.proto, ADR-1809; `service/curation.rs`).
 //!
 //! **THE DEADLINE (ADR-1019).** Each handler reads the caller's `grpc-timeout`
 //! with `Deadline::of`, and the `tag-db` call is bounded by the smaller of what
@@ -40,6 +43,11 @@ use crate::pb::yadgar::tag::v1::tag_db_service_client::TagDbServiceClient;
 /// private fields and this file's helpers without widening them; this file
 /// holds what answering costs, `handlers` what is answered.
 mod handlers;
+
+/// The checked bodies of the three curation RPCs and the one caller they
+/// admit (tagapi.proto, ADR-1809).
+mod curation;
+pub use curation::GATEWAY_CALLER;
 
 /// The service name every telemetry record carries.
 const SERVICE: &str = "tag";
