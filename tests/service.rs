@@ -17,6 +17,7 @@ use yadgar_tag::pb::yadgar::common::v1 as common;
 use yadgar_tag::pb::yadgar::tag::v1 as db;
 use yadgar_tag::pb::yadgar::tagapi::v1 as api;
 use yadgar_tag::pb::yadgar::tagapi::v1::tag_service_server::TagService;
+use yadgar_tag::service::GATEWAY_CALLER;
 
 fn key(k: &str) -> Option<common::Idempotency> {
     Some(common::Idempotency { key: k.to_string() })
@@ -588,12 +589,15 @@ async fn retire_forwards_its_fields_and_tag_db_s_refusal_unchanged() {
     .await;
 
     let refused = tag
-        .retire_tag(Request::new(api::RetireTagRequest {
-            idempotency: key("k2"),
-            scope: scope(),
-            id: "yadgar:tag:retire-me".into(),
-            expect_version: 3,
-        }))
+        .retire_tag_as(
+            Some(GATEWAY_CALLER),
+            Request::new(api::RetireTagRequest {
+                idempotency: key("k2"),
+                scope: scope(),
+                id: "yadgar:tag:retire-me".into(),
+                expect_version: 3,
+            }),
+        )
         .await
         .expect_err("tag-db refused");
 
@@ -635,12 +639,15 @@ async fn reason_tokens_reach_the_caller_verbatim() {
         })
         .await;
         let refused = tag
-            .promote_tag(Request::new(api::PromoteTagRequest {
-                idempotency: key("k3"),
-                scope: scope(),
-                id: "yadgar:tag:x".into(),
-                expect_version: 3,
-            }))
+            .promote_tag_as(
+                Some(GATEWAY_CALLER),
+                Request::new(api::PromoteTagRequest {
+                    idempotency: key("k3"),
+                    scope: scope(),
+                    id: "yadgar:tag:x".into(),
+                    expect_version: 3,
+                }),
+            )
             .await
             .expect_err("tag-db refused");
         assert_eq!(refused.code(), code);
@@ -666,7 +673,7 @@ async fn promote_forwards_its_fields_and_the_answer_unchanged() {
     };
 
     let answer = tag
-        .promote_tag(Request::new(sent))
+        .promote_tag_as(Some(GATEWAY_CALLER), Request::new(sent))
         .await
         .expect("promoted")
         .into_inner();
@@ -695,13 +702,16 @@ async fn alias_forwards_its_fields_and_the_answer_unchanged() {
     .await;
 
     let answer = tag
-        .alias_tag(Request::new(api::AliasTagRequest {
-            idempotency: key("k5"),
-            scope: scope(),
-            id: "yadgar:tag:decisions".into(),
-            canonical_urn: "yadgar:tag:decision".into(),
-            expect_version: 1,
-        }))
+        .alias_tag_as(
+            Some(GATEWAY_CALLER),
+            Request::new(api::AliasTagRequest {
+                idempotency: key("k5"),
+                scope: scope(),
+                id: "yadgar:tag:decisions".into(),
+                canonical_urn: "yadgar:tag:decision".into(),
+                expect_version: 1,
+            }),
+        )
         .await
         .expect("aliased")
         .into_inner();
@@ -831,4 +841,130 @@ async fn an_answer_in_another_order_is_internal() {
         .await
         .expect_err("a reordered answer cannot be paired");
     assert_eq!(refused.code(), Code::Internal);
+}
+
+// ---------------------------------------------------------------------------
+// THE CURATION CALLER (tagapi.proto, ADR-1809): the check without a handshake.
+// `tests/curation_caller.rs` proves the same through a real mTLS listener.
+// ---------------------------------------------------------------------------
+
+/// Each curation RPC through its checked body, as caller `caller`.
+async fn curate_as(
+    tag: &yadgar_tag::service::Tag,
+    caller: Option<&str>,
+) -> Vec<(&'static str, Result<(), tonic::Status>)> {
+    let promote = tag
+        .promote_tag_as(
+            caller,
+            Request::new(api::PromoteTagRequest {
+                idempotency: key("k-p"),
+                scope: scope(),
+                id: "yadgar:tag:p".into(),
+                expect_version: 1,
+            }),
+        )
+        .await
+        .map(drop);
+    let alias = tag
+        .alias_tag_as(
+            caller,
+            Request::new(api::AliasTagRequest {
+                idempotency: key("k-a"),
+                scope: scope(),
+                id: "yadgar:tag:decisions".into(),
+                canonical_urn: "yadgar:tag:decision".into(),
+                expect_version: 1,
+            }),
+        )
+        .await
+        .map(drop);
+    let retire = tag
+        .retire_tag_as(
+            caller,
+            Request::new(api::RetireTagRequest {
+                idempotency: key("k-r"),
+                scope: scope(),
+                id: "yadgar:tag:r".into(),
+                expect_version: 1,
+            }),
+        )
+        .await
+        .map(drop);
+    vec![
+        ("PromoteTag", promote),
+        ("AliasTag", alias),
+        ("RetireTag", retire),
+    ]
+}
+
+/// The one admitted caller is the gateway's leaf name, exactly.
+#[test]
+fn the_admitted_curation_caller_is_the_gateway_s_leaf() {
+    assert_eq!(GATEWAY_CALLER, "gateway-caller");
+}
+
+/// `gateway-caller` is admitted on all three, and each call reaches tag-db.
+#[tokio::test]
+async fn the_gateway_s_caller_reaches_tag_db_on_every_curation_rpc() {
+    let (tag, seen) = wire(Script::default()).await;
+    for (rpc, result) in curate_as(&tag, Some(GATEWAY_CALLER)).await {
+        assert!(result.is_ok(), "{rpc}: {result:?}");
+    }
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        (seen.promote.len(), seen.alias.len(), seen.retire.len()),
+        (1, 1, 1)
+    );
+}
+
+/// Every other caller, and no caller, is PERMISSION_DENIED with no tag-db
+/// call: another module's leaf, a trailing space, a case variant, a longer
+/// name, the empty name and no verified leaf at all.
+#[tokio::test]
+async fn any_other_curation_caller_is_refused_before_tag_db() {
+    let (tag, seen) = wire(Script::default()).await;
+    let callers = [
+        Some("memory-caller"),
+        Some("wiki-caller"),
+        Some("seeder-caller"),
+        Some("gateway-caller "),
+        Some("Gateway-Caller"),
+        Some("gateway-caller-2"),
+        Some(""),
+        None,
+    ];
+    for caller in callers {
+        for (rpc, result) in curate_as(&tag, caller).await {
+            let refused = result.expect_err(&format!("{rpc} as {caller:?} must be refused"));
+            assert_eq!(
+                refused.code(),
+                Code::PermissionDenied,
+                "{rpc} as {caller:?}"
+            );
+        }
+    }
+    assert_eq!(
+        seen.lock().unwrap().calls(),
+        0,
+        "no refused call reaches tag-db"
+    );
+}
+
+/// A handler called directly carries no peer certificate, so it has no
+/// caller and is refused: the gRPC handler reads the name off the handshake,
+/// never a default.
+#[tokio::test]
+async fn a_curation_handler_with_no_handshake_is_refused() {
+    let (tag, seen) = wire(Script::default()).await;
+    let refused = tag
+        .promote_tag(Request::new(api::PromoteTagRequest {
+            idempotency: key("k-d"),
+            scope: scope(),
+            id: "yadgar:tag:p".into(),
+            expect_version: 1,
+        }))
+        .await
+        .expect_err("no handshake, no caller");
+    assert_eq!(refused.code(), Code::PermissionDenied);
+    assert_eq!(seen.lock().unwrap().calls(), 0);
 }
