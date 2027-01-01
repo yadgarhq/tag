@@ -17,7 +17,7 @@
 //! with `Deadline::of`, and the `tag-db` call is bounded by the smaller of what
 //! is left and the chart's `tagDb.requestTimeoutSeconds` ceiling. When the
 //! caller's deadline cuts the call it answers `DEADLINE_EXCEEDED`; when the
-//! ceiling cuts it, `UNAVAILABLE` (`Tag::forward`).
+//! ceiling cuts it, `DEADLINE_EXCEEDED` too (ADR-1919; `Tag::forward`).
 //!
 //! **WHEN `tag-db` CANNOT BE REACHED** the channel answers `UNAVAILABLE`, and
 //! that status is passed on as it is: the class ADR-1644 makes every tagging
@@ -206,8 +206,9 @@ impl Tag {
     /// the smaller of the caller's remaining time and the ceiling. A call cut
     /// by the CALLER'S deadline is `DEADLINE_EXCEEDED`: the caller's time ran
     /// out. A call cut by tag's own CEILING (no caller deadline, or one above
-    /// the ceiling) is `UNAVAILABLE`, as a store that cannot be reached is: the
-    /// caller still has time, and a retry may reach a replica that answers.
+    /// the ceiling) is `DEADLINE_EXCEEDED` as well (ADR-1919 (1)), as memory and
+    /// wiki answer: tag ran out of its own time, which is not a store that
+    /// cannot be reached (`UNAVAILABLE`).
     /// Neither cut is logged as "tag-db returned an error", because tag-db
     /// returned nothing. A `DEADLINE_EXCEEDED` that tag-db itself answered,
     /// inside the bound, is its refusal and passes through unchanged.
@@ -291,9 +292,7 @@ impl Tag {
             ceiling = ?self.ceiling,
             "tag-db did not answer within the request ceiling"
         );
-        Status::unavailable(
-            "the tag store did not answer within tagDb.requestTimeoutSeconds — retry",
-        )
+        Status::deadline_exceeded("the tag store did not answer within tagDb.requestTimeoutSeconds")
     }
 }
 
