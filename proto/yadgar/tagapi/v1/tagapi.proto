@@ -30,10 +30,12 @@
 // client certificate. mTLS alone cannot tell the gateway apart, because every
 // module's leaf verifies against the same internal CA. The refusal is a
 // wiring fault, not an administrator decision; the gateway still decides who
-// is an administrator. tag must serve with `tls.clientAuth: required`: with
-// `off` or `optional` no call carries a verified leaf, and every curation
-// call is refused. ResolveTags, BatchGetTags, ExpandTags and ListTags do not
-// check the caller.
+// is an administrator. tag should serve with `tls.clientAuth: required`.
+// With `off` no call carries a verified leaf, and every curation call is
+// refused. With `optional` a call that presents no certificate is refused;
+// a presented leaf is still verified, so the gateway's is admitted.
+// ResolveTags, BatchGetTags, ExpandTags and ListTags do not check the
+// caller.
 syntax = "proto3";
 
 package yadgar.tagapi.v1;
