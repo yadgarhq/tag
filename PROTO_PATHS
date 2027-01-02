@@ -8,3 +8,10 @@
 yadgar/common/v1
 yadgar/tag/v1
 yadgar/tagapi/v1
+#
+# ORDER (ADR-1422, yaadgaar 1553): the `proto` job of the `repin` workflow in
+# yadgarhq/actions reads the last line below and never moves PROTO_VERSION above
+# the lowest PROTO_VERSION those repositories carry on their default branch. The
+# server goes first, then its callers. That line holds names only. tag dials
+# `tag-db` (its own store service, src/service.rs).
+# after: tag-db
